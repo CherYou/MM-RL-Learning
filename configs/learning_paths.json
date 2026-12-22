@@ -6,8 +6,6 @@
     "dapo",
     "gspo",
     "dpo",
-    "arpo",
-    "aepo",
     "search-r1",
     "retool",
     "alfworld",
@@ -38,8 +36,6 @@
       "ids": [
         "loss-basics",
         "grpo",
-        "arpo",
-        "aepo",
         "search-r1",
         "retool",
         "vision-grpo"
@@ -92,16 +88,6 @@
         "sac",
         "her",
         "iql"
-      ]
-    },
-    "agentic-tool-rl": {
-      "title": "ARPO / AEPO 智能体策略优化",
-      "ids": [
-        "loss-basics",
-        "grpo",
-        "arpo",
-        "aepo",
-        "retool"
       ]
     }
   },

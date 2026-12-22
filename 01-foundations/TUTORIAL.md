@@ -818,7 +818,7 @@ L_{\mathrm{CISPO\text{-}demo}}
 [repo-models]: ../src/agentic_rl/models.py
 [repo-ppo]: ../02-ppo/TUTORIAL.md
 [repo-grpo]: ../03-grpo/TUTORIAL.md
-[repo-opd]: ../13-general-opd/TUTORIAL.md
+[repo-opd]: ../11-general-opd/TUTORIAL.md
 [repo-dpo]: ../06-dpo/TUTORIAL.md
 
 <!-- NAV:BOTTOM:BEGIN -->

@@ -62,7 +62,7 @@
     },
     "expectile": {
       "title": "expectile（非 quantile）",
-      "path": "21-iql/TUTORIAL.md",
+      "path": "19-iql/TUTORIAL.md",
       "anchor": "expectile-not-quantile"
     }
   }

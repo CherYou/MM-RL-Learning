@@ -19,7 +19,7 @@ python examples/math/loss_walkthrough.py
 接着阅读：
 
 1. **主线 01** [损失函数与策略梯度基础](01-foundations/TUTORIAL.md)
-2. [全书目录](docs/CHAPTERS.md)按六篇组织 21 章，每章都可以直接打开教程。
+2. [全书目录](docs/CHAPTERS.md)按六篇组织 19 章，每章都可以直接打开教程。
 3. 专题捷径：[LEARNING_PATH](docs/LEARNING_PATH.md) · 末章后：[NEXT_STEPS](docs/NEXT_STEPS.md)
 
 ## 全书六篇
@@ -28,10 +28,10 @@ python examples/math/loss_walkthrough.py
 | --- | ---: | --- |
 | [共同基础](docs/families/00-foundations.md) | 01 | 损失与策略梯度 |
 | [策略与偏好](docs/families/01-policy-preference.md) | 02–06 | PPO、GRPO、DAPO、GSPO、DPO |
-| [工具与多模态](docs/families/02-tools-multimodal.md) | 07–12 | ARPO、AEPO、Search-R1、ReTool、ALFWorld、Vision-GRPO |
-| [蒸馏与应用](docs/families/03-distillation.md) | 13–15 | General OPD、OPSD、AgentOPSD |
-| [长程 Agent](docs/families/04-long-horizon.md) | 16–17 | TEMPO、Harness-RL |
-| [控制与离线](docs/families/05-control-offline.md) | 18–21 | TD3、SAC、HER、IQL |
+| [工具与多模态](docs/families/02-tools-multimodal.md) | 07–10 | Search-R1、ReTool、ALFWorld、Vision-GRPO |
+| [蒸馏与应用](docs/families/03-distillation.md) | 11–13 | General OPD、OPSD、AgentOPSD |
+| [长程 Agent](docs/families/04-long-horizon.md) | 14–15 | TEMPO、Harness-RL |
+| [控制与离线](docs/families/05-control-offline.md) | 16–19 | TD3、SAC、HER、IQL |
 
 ## 仓库内容
 
@@ -47,7 +47,7 @@ python examples/math/loss_walkthrough.py
 | 快速 LLM 实践 | 比率与裁剪 → 最小 GRPO → ReTool / Vision-GRPO | [学习路线](docs/LEARNING_PATH.md#专题捷径) |
 | 连续控制 | 基础 → SAC/TD3 → HER / IQL | [学习路线](docs/LEARNING_PATH.md#专题捷径) |
 
-偏好与蒸馏是旁支：从 [General OPD](13-general-opd/TUTORIAL.md) 进入即可。
+偏好与蒸馏是旁支：从 [General OPD](11-general-opd/TUTORIAL.md) 进入即可。
 
 ## 章节目录与推荐顺序
 
@@ -61,21 +61,19 @@ python examples/math/loss_walkthrough.py
 | [04-dapo](04-dapo/README.md) | [TUTORIAL.md](04-dapo/TUTORIAL.md) | Clip-Higher、补采、token reduction、长度处理 | verl WorkerGroup |
 | [05-gspo](05-gspo/README.md) | [TUTORIAL.md](05-gspo/TUTORIAL.md) | 序列级几何平均 ratio 与 clipping | TRL GRPOTrainer |
 | [06-dpo](06-dpo/README.md) | [TUTORIAL.md](06-dpo/TUTORIAL.md) | chosen/rejected 与 reference 校正 | TRL DPOTrainer |
-| [07-arpo](07-arpo/README.md) | [TUTORIAL.md](07-arpo/TUTORIAL.md) | 工具后高熵分支、步级优势归因 | verl WorkerGroup |
-| [08-aepo](08-aepo/README.md) | [TUTORIAL.md](08-aepo/TUTORIAL.md) | 熵平衡 rollout/裁剪/优势 | verl WorkerGroup |
-| [09-search-r1](09-search-r1/README.md) | [TUTORIAL.md](09-search-r1/TUTORIAL.md) | 本地真实文档检索、多轮 observation mask | verl WorkerGroup |
-| [10-retool](10-retool/README.md) | [TUTORIAL.md](10-retool/TUTORIAL.md) | 实际数值 Python 执行、代码/观察交织 | verl WorkerGroup |
-| [11-alfworld](11-alfworld/README.md) | [TUTORIAL.md](11-alfworld/TUTORIAL.md) | 真实 TextWorld 游戏，独立 rollout 组 | verl WorkerGroup |
-| [12-vision-grpo](12-vision-grpo/README.md) | [TUTORIAL.md](12-vision-grpo/TUTORIAL.md) | 实际图片输入、VLM logprob 与反传 | verl + Transformers VLM |
-| [13-general-opd](13-general-opd/README.md) | [TUTORIAL.md](13-general-opd/TUTORIAL.md) | 学生采样、教师复评、sampled reverse KL | verl WorkerGroup |
-| [14-opsd](14-opsd/README.md) | [TUTORIAL.md](14-opsd/TUTORIAL.md) | 固定 step-0 Teacher，特权 solution 条件 | verl WorkerGroup |
-| [15-agentopsd](15-agentopsd/README.md) | [TUTORIAL.md](15-agentopsd/TUTORIAL.md) | 当前快照 + Skill，turn-level credit | verl WorkerGroup |
-| [16-tempo](16-tempo/README.md) | [TUTORIAL.md](16-tempo/TUTORIAL.md) | 状态重放、macro-step、生成式 critic（进阶研读） | verl WorkerGroup |
-| [17-harness-rl](17-harness-rl/README.md) | [TUTORIAL.md](17-harness-rl/TUTORIAL.md) | 接口记录、session prefix trees、CAPO | verl WorkerGroup |
-| [18-td3](18-td3/README.md) | [TUTORIAL.md](18-td3/TUTORIAL.md) | 双 Q、延迟 actor、目标动作平滑 | PyTorch embodied |
-| [19-sac](19-sac/README.md) | [TUTORIAL.md](19-sac/TUTORIAL.md) | 连续策略、最大熵、双 Q 与自动温度 | PyTorch embodied |
-| [20-her](20-her/README.md) | [TUTORIAL.md](20-her/TUTORIAL.md) | 同轨迹 future goal 重标记 + TD3 | PyTorch embodied |
-| [21-iql](21-iql/README.md) | [TUTORIAL.md](21-iql/TUTORIAL.md) | 固定数据、expectile V、优势加权模仿 | PyTorch embodied |
+| [07-search-r1](07-search-r1/README.md) | [TUTORIAL.md](07-search-r1/TUTORIAL.md) | 本地真实文档检索、多轮 observation mask | verl WorkerGroup |
+| [08-retool](08-retool/README.md) | [TUTORIAL.md](08-retool/TUTORIAL.md) | 实际数值 Python 执行、代码/观察交织 | verl WorkerGroup |
+| [09-alfworld](09-alfworld/README.md) | [TUTORIAL.md](09-alfworld/TUTORIAL.md) | 真实 TextWorld 游戏，独立 rollout 组 | verl WorkerGroup |
+| [10-vision-grpo](10-vision-grpo/README.md) | [TUTORIAL.md](10-vision-grpo/TUTORIAL.md) | 实际图片输入、VLM logprob 与反传 | verl + Transformers VLM |
+| [11-general-opd](11-general-opd/README.md) | [TUTORIAL.md](11-general-opd/TUTORIAL.md) | 学生采样、教师复评、sampled reverse KL | verl WorkerGroup |
+| [12-opsd](12-opsd/README.md) | [TUTORIAL.md](12-opsd/TUTORIAL.md) | 固定 step-0 Teacher，特权 solution 条件 | verl WorkerGroup |
+| [13-agentopsd](13-agentopsd/README.md) | [TUTORIAL.md](13-agentopsd/TUTORIAL.md) | 当前快照 + Skill，turn-level credit | verl WorkerGroup |
+| [14-tempo](14-tempo/README.md) | [TUTORIAL.md](14-tempo/TUTORIAL.md) | 状态重放、macro-step、生成式 critic（进阶研读） | verl WorkerGroup |
+| [15-harness-rl](15-harness-rl/README.md) | [TUTORIAL.md](15-harness-rl/TUTORIAL.md) | 接口记录、session prefix trees、CAPO | verl WorkerGroup |
+| [16-td3](16-td3/README.md) | [TUTORIAL.md](16-td3/TUTORIAL.md) | 双 Q、延迟 actor、目标动作平滑 | PyTorch embodied |
+| [17-sac](17-sac/README.md) | [TUTORIAL.md](17-sac/TUTORIAL.md) | 连续策略、最大熵、双 Q 与自动温度 | PyTorch embodied |
+| [18-her](18-her/README.md) | [TUTORIAL.md](18-her/TUTORIAL.md) | 同轨迹 future goal 重标记 + TD3 | PyTorch embodied |
+| [19-iql](19-iql/README.md) | [TUTORIAL.md](19-iql/TUTORIAL.md) | 固定数据、expectile V、优势加权模仿 | PyTorch embodied |
 
 ## 怎样读实验结果
 

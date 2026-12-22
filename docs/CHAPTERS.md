@@ -1,4 +1,4 @@
-# 全书目录（21 章）
+# 全书目录（19 章）
 
 每章开头和结尾都可以前往相邻章节。若想从一个具体问题入手，可以按[学习路线](LEARNING_PATH.md)选读。
 
@@ -15,8 +15,6 @@ flowchart TD
   G -->|图文条件应用| VG[Vision-GRPO]
   F -->|KL 与教师反馈基础| O[General OPD]
   O -->|本地特权信息设置| OS[OPSD]
-  G -->|工具反馈后的熵与分支| AR[ARPO]
-  AR -->|分支预算与熵感知优势| AE[AEPO]
   OS -->|教师视角联系| AO[AgentOPSD]
   AL -->|环境前置| AO
   G -->|本地终局优势| AO
@@ -56,12 +54,10 @@ flowchart TD
 
 | 章号 | 教程 | 实际正文 |
 | ---: | --- | --- |
-| 07 | ARPO：工具后高熵分支与步级信用 | [07-arpo/TUTORIAL.md](../07-arpo/TUTORIAL.md) |
-| 08 | AEPO：熵平衡智能体策略优化 | [08-aepo/TUTORIAL.md](../08-aepo/TUTORIAL.md) |
-| 09 | Search-R1：学习检索与观察 mask | [09-search-r1/TUTORIAL.md](../09-search-r1/TUTORIAL.md) |
-| 10 | ReTool：真实执行与工具决策 | [10-retool/TUTORIAL.md](../10-retool/TUTORIAL.md) |
-| 11 | ALFWorld：有状态环境中的策略学习 | [11-alfworld/TUTORIAL.md](../11-alfworld/TUTORIAL.md) |
-| 12 | Vision-GRPO：图像条件下的策略学习 | [12-vision-grpo/TUTORIAL.md](../12-vision-grpo/TUTORIAL.md) |
+| 07 | Search-R1：学习检索与观察 mask | [07-search-r1/TUTORIAL.md](../07-search-r1/TUTORIAL.md) |
+| 08 | ReTool：真实执行与工具决策 | [08-retool/TUTORIAL.md](../08-retool/TUTORIAL.md) |
+| 09 | ALFWorld：有状态环境中的策略学习 | [09-alfworld/TUTORIAL.md](../09-alfworld/TUTORIAL.md) |
+| 10 | Vision-GRPO：图像条件下的策略学习 | [10-vision-grpo/TUTORIAL.md](../10-vision-grpo/TUTORIAL.md) |
 
 本篇导读：[families/02-tools-multimodal.md](families/02-tools-multimodal.md)
 
@@ -69,9 +65,9 @@ flowchart TD
 
 | 章号 | 教程 | 实际正文 |
 | ---: | --- | --- |
-| 13 | General OPD：学生采样与教师反馈 | [13-general-opd/TUTORIAL.md](../13-general-opd/TUTORIAL.md) |
-| 14 | OPSD：特权信息与自教师 | [14-opsd/TUTORIAL.md](../14-opsd/TUTORIAL.md) |
-| 15 | AgentOPSD：自教师辅助的轮次信用 | [15-agentopsd/TUTORIAL.md](../15-agentopsd/TUTORIAL.md) |
+| 11 | General OPD：学生采样与教师反馈 | [11-general-opd/TUTORIAL.md](../11-general-opd/TUTORIAL.md) |
+| 12 | OPSD：特权信息与自教师 | [12-opsd/TUTORIAL.md](../12-opsd/TUTORIAL.md) |
+| 13 | AgentOPSD：自教师辅助的轮次信用 | [13-agentopsd/TUTORIAL.md](../13-agentopsd/TUTORIAL.md) |
 
 本篇导读：[families/03-distillation.md](families/03-distillation.md)
 
@@ -79,8 +75,8 @@ flowchart TD
 
 | 章号 | 教程 | 实际正文 |
 | ---: | --- | --- |
-| 16 | TEMPO：短分支、估值与状态恢复 | [16-tempo/TUTORIAL.md](../16-tempo/TUTORIAL.md) |
-| 17 | Harness-RL：调用记录与参数分区 | [17-harness-rl/TUTORIAL.md](../17-harness-rl/TUTORIAL.md) |
+| 14 | TEMPO：短分支、估值与状态恢复 | [14-tempo/TUTORIAL.md](../14-tempo/TUTORIAL.md) |
+| 15 | Harness-RL：调用记录与参数分区 | [15-harness-rl/TUTORIAL.md](../15-harness-rl/TUTORIAL.md) |
 
 本篇导读：[families/04-long-horizon.md](families/04-long-horizon.md)
 
@@ -88,10 +84,10 @@ flowchart TD
 
 | 章号 | 教程 | 实际正文 |
 | ---: | --- | --- |
-| 18 | TD3：确定性策略与双 Q 稳定化 | [18-td3/TUTORIAL.md](../18-td3/TUTORIAL.md) |
-| 19 | SAC：随机策略与最大熵目标 | [19-sac/TUTORIAL.md](../19-sac/TUTORIAL.md) |
-| 20 | HER：目标条件经验重标记 | [20-her/TUTORIAL.md](../20-her/TUTORIAL.md) |
-| 21 | IQL：固定数据、expectile 与加权模仿 | [21-iql/TUTORIAL.md](../21-iql/TUTORIAL.md) |
+| 16 | TD3：确定性策略与双 Q 稳定化 | [16-td3/TUTORIAL.md](../16-td3/TUTORIAL.md) |
+| 17 | SAC：随机策略与最大熵目标 | [17-sac/TUTORIAL.md](../17-sac/TUTORIAL.md) |
+| 18 | HER：目标条件经验重标记 | [18-her/TUTORIAL.md](../18-her/TUTORIAL.md) |
+| 19 | IQL：固定数据、expectile 与加权模仿 | [19-iql/TUTORIAL.md](../19-iql/TUTORIAL.md) |
 
 本篇导读：[families/05-control-offline.md](families/05-control-offline.md)
 

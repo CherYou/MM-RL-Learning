@@ -35,7 +35,7 @@ python examples/math/loss_walkthrough.py
 | 快速 LLM | 01 → 03 GRPO → 工具/检索 → Vision-GRPO |
 | 连续控制 | 01 → 18 TD3 → 19 SAC → 20 HER / 21 IQL |
 
-如果手头有成对的偏好数据，从[第 06 章 DPO](../06-dpo/TUTORIAL.md)开始。如果想学习如何用教师指导学生自己生成的回答，读[第 13 章 General OPD](../13-general-opd/TUTORIAL.md)。
+如果手头有成对的偏好数据，从[第 06 章 DPO](../06-dpo/TUTORIAL.md)开始。如果想学习如何用教师指导学生自己生成的回答，读[第 13 章 General OPD](../11-general-opd/TUTORIAL.md)。
 
 ## 完整环境安装
 

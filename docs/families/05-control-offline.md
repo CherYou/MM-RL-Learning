@@ -6,10 +6,10 @@
 
 | 章号 | 教程 | 默认入口 |
 | ---: | --- | --- |
-| 18 | [TD3](../../18-td3/TUTORIAL.md)（含 DDPG 短前导） | `18-td3/train.py` |
-| 19 | [SAC](../../19-sac/TUTORIAL.md) | `19-sac/train.py` |
-| 20 | [HER](../../20-her/TUTORIAL.md)（TD3 + 重标记） | `20-her/train.py` |
-| 21 | [IQL](../../21-iql/TUTORIAL.md) | `21-iql/train.py` |
+| 16 | [TD3](../../16-td3/TUTORIAL.md)（含 DDPG 短前导） | `16-td3/train.py` |
+| 17 | [SAC](../../17-sac/TUTORIAL.md) | `17-sac/train.py` |
+| 18 | [HER](../../18-her/TUTORIAL.md)（TD3 + 重标记） | `18-her/train.py` |
+| 19 | [IQL](../../19-iql/TUTORIAL.md) | `19-iql/train.py` |
 
 顺序 TD3→SAC→HER→IQL 是**教学阅读顺序**，不是断言四者严格逐代演化。
 

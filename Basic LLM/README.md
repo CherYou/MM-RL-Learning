@@ -9,6 +9,6 @@
 
 ## 阅读建议
 
-先按模型版本找到作者的技术报告，用中文译稿辅助阅读。想了解报告中用到的强化学习方法，可以对照 [GRPO](../03-grpo/TUTORIAL.md) 的组内奖励和 [General OPD](../13-general-opd/TUTORIAL.md) 的教师反馈。
+先按模型版本找到作者的技术报告，用中文译稿辅助阅读。想了解报告中用到的强化学习方法，可以对照 [GRPO](../03-grpo/TUTORIAL.md) 的组内奖励和 [General OPD](../11-general-opd/TUTORIAL.md) 的教师反馈。
 
 [← 总目录](../README.md) · [强化学习章节目录](../docs/CHAPTERS.md)

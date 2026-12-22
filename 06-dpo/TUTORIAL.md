@@ -1,7 +1,7 @@
 # 06｜DPO：从偏好对直接优化策略
 
 <!-- NAV:TOP:BEGIN -->
-[← 上一章：05 GSPO：序列级比率与裁剪](../05-gspo/TUTORIAL.md) · [全书目录](../docs/CHAPTERS.md) · [本篇目录](../docs/families/01-policy-preference.md) · [下一章：07 ARPO：工具后的高熵分支采样与步级信用 →](../07-arpo/TUTORIAL.md)
+[← 上一章：05 GSPO：序列级比率与裁剪](../05-gspo/TUTORIAL.md) · [全书目录](../docs/CHAPTERS.md) · [本篇目录](../docs/families/01-policy-preference.md) · [下一章：07 Search-R1：学习检索与观察 mask →](../07-search-r1/TUTORIAL.md)
 <!-- NAV:TOP:END -->
 
 [学习路线](../docs/LEARNING_PATH.md) · [BCE 与偏好分差](../01-foundations/TUTORIAL.md) · [运行说明](README.md)
@@ -307,5 +307,5 @@ python 06-dpo/eval.py --checkpoint "$RUN_DIR/checkpoint-final" --limit 32
 ---
 
 <!-- NAV:BOTTOM:BEGIN -->
-[← 上一章：05 GSPO：序列级比率与裁剪](../05-gspo/TUTORIAL.md) · [全书目录](../docs/CHAPTERS.md) · [本篇目录](../docs/families/01-policy-preference.md) · [下一章：07 ARPO：工具后的高熵分支采样与步级信用 →](../07-arpo/TUTORIAL.md)
+[← 上一章：05 GSPO：序列级比率与裁剪](../05-gspo/TUTORIAL.md) · [全书目录](../docs/CHAPTERS.md) · [本篇目录](../docs/families/01-policy-preference.md) · [下一章：07 Search-R1：学习检索与观察 mask →](../07-search-r1/TUTORIAL.md)
 <!-- NAV:BOTTOM:END -->
