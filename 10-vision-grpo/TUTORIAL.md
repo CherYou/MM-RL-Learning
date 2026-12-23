@@ -4,127 +4,230 @@
 [← 上一章：09 ALFWorld：有状态环境中的策略学习](../09-alfworld/TUTORIAL.md) · [全书目录](../docs/CHAPTERS.md) · [本篇目录](../docs/families/02-tools-multimodal.md) · [下一章：11 General OPD：学生采样与教师反馈 →](../11-general-opd/TUTORIAL.md)
 <!-- NAV:TOP:END -->
 
-[学习路线](../docs/LEARNING_PATH.md) · [GRPO 基础](../03-grpo/TUTORIAL.md) · [运行入口](README.md)
+[学习路线](../docs/LEARNING_PATH.md) · [GRPO 基础](../03-grpo/TUTORIAL.md) · [数据准备](../docs/DATA.md) · [运行入口](README.md)
 
-**本章默认教学后端：verl + Transformers VLM（`verl.yaml`）。** 不是新的 loss 名称；变化在**条件输入身份**。
+**本章默认教学后端：verl + Transformers VLM（`verl.yaml`）。** 请先记住核心定位：**Vision-GRPO 不是一种取代 GRPO 的全新 Loss，核心变化在于条件输入身份从纯文字扩展为图文对 $`(x, I)`$。**
 
-**相对 GRPO，改变了什么？**
+**本章学习任务：** 掌握视觉语言模型（VLM）接入 GRPO 时的“两层验证法”（先证 L1 图像链路真连通，再测 L2 图文解题能力）；厘清“图像位 `mask = 0`”与“视觉编码器冻结”两个独立开关的本质区别；理解视觉占位 Token 屏蔽与 `0 × (-inf) = NaN` 的数值防护，并顺着 `models.py`、`rollout.py`、`protocol.py`、`actor.py` 走通多模态 `extras` 传递全链。
 
-| 组件 | 文字 GRPO | Vision-GRPO（本章） |
-| --- | --- | --- |
-| 条件 | 仅问题文本 x | (x, 图像 I + processor extras) |
-| 组内一致性 | 同题 | 同题 + **同一张图** |
-| old/current/ref | 文字 token 一致即可 | 必须看到**同一视觉输入** |
-| 梯度路径 | 文字 logits | 可经视觉特征到可训练视觉模块 |
-| mask vs 冻结 | 较少混淆 | 图像位 mask=0 ≠ 视觉参数冻结 |
+---
 
-一道几何题可能只在图片中标注角度。如果代码只给模型传了文件名而没读像素，loss 再正常也没有训练看图解题。Vision-GRPO 的关键变化是策略多了图像条件，组内奖励与 policy gradient 的主体仍可沿用 GRPO。
+一道几何题的题干可能只写着“求图中角 A 的度数”，而另两个角 `50°` 和 `60°` 全画在配图里。如果训练代码只把图片文件名拼进了 Prompt 却没把解码后的像素张量送进模型，哪怕训练 Loss 曲线看起来再平滑，模型也没有在学习“看图解题”。
 
 ![图像和问题共同进入视觉语言模型，同一条件下采样回答并进行组内更新](../docs/assets/algorithms/vision-grpo.png)
 
-图中四个回答来自同一策略的多次采样，不表示训练四套不同权重。这里的图像问答训练也不等于 VLA 机器人控制。
+图中四条回答来自**同一个 VLM 策略**在同一图文条件下的 4 次采样，并非训练四套权重。同时注意边界：本章的图像几何问答（GeoQA）训练的是图文条件文本策略，**不等于**完整的 VLA 机器人控制（差距说明见 [LEARNING_PATH.md](../docs/LEARNING_PATH.md)）。
 
-## 两层检查：先证明“图进来了”，再谈“学会看图”
+---
 
-| 层级 | 检查 | 能说明 | 不能说明 |
-| --- | --- | --- | --- |
-| L1 输入链路 | 固定文字与候选答案，只替换图片，看 logprob 是否变化 | 图像影响了打分 | 模型已理解图意 |
-| L2 能力 | 独立图文题上的正确率（训练前后、与训练隔离） | 条件策略变好 | 论文级 VLM 复现 |
+## 1. 架构对比：纯文字 GRPO vs Vision-GRPO
 
-生成时有图、更新时丢图 → ratio 无意义。先核对 extras 随 `Sample` 传递，再评估任务正确率。
+| 机制维度 | 纯文字 GRPO（第 03 章） | Vision-GRPO（本章） | 工程关注重点 |
+| :--- | :--- | :--- | :--- |
+| **策略条件输入** | 仅问题文本 $`x`$ | **图文对 $`(x, I)`$ + processor 元数据 `extras`** | 必须传解码像素张量与网格元数据，而非图片路径字符串 |
+| **同组一致性** | 同题文字 $`x`$ | **同题文字 $`x`$ + 同一张图片 $`I`$** | 同题配不同图属于不同条件，绝不能混进同一组标准化 |
+| **old / current / ref 对齐** | 文字 Token ID 对齐即可 | **必须看到完全相同的视觉输入 `extras`** | 采样带图、更新丢图会导致重要性比率 $`r_{i,t}`$ 彻底失真 |
+| **梯度反向传播** | 沿语言模型 logits 回传 | **可经回答 logits → 视觉特征 → 可训练视觉模块** | 没有“预测图片 Token”的直接损失，视觉分支依然能收到梯度 |
+| **`mask` vs 冻结** | 较少混淆 | **图像占位 `mask = 0` ≠ 视觉编码器参数冻结** | `mask` 管损失目标位置，`requires_grad` 管参数是否更新 |
+| **特殊输出协议** | 常规词表生成 | **生成与评分双侧屏蔽图像/视频占位 Token** | 防止随机小模型吐出 `<image>`，同时防范 `0 × (-inf) = NaN` |
 
-## 从文字条件扩展到图像条件
+---
 
-Vision-GRPO 在这里是“给视觉语言模型使用 GRPO”的章节名称，不指一条取代 GRPO 的全新 loss。VLM 是 Vision-Language Model（视觉语言模型）；GRPO 是 Group Relative Policy Optimization（组相对策略优化）。先懂同题多次回答、按组奖励计算优势，再把“同题”扩成“同一文字加同一张图”。
+## 2. 两层验证框架：先证明“图进来了”，再谈“学会看图”
 
-设题目只写“图中角 A 是多少度”，图中给出另外两个角为 50° 和 60°。模型需要读取图像信息、形成三角形内角和的推理，再输出 70°。最后一个正确性分数并不直接告诉你错在读图还是算术，也不提供像素级标注；训练通过文字答案的概率依赖图像特征，把信号传到允许训练的参数。
+多模态强化学习最怕“盲人摸象”——模型靠背诵文字选项规律也能拿到一定分数。因此必须把验证严格拆成两层：
 
-同一道文字配两张不同图应视为两道不同条件的问题。组内多个回答必须共享同一图片，old/current/ref 打分也必须看到同一视觉输入。否则算法比较的不是策略变了多少，而可能只是输入换了。
+| 验证层级 | 具体做法 | 能证明什么 | 不能证明什么 |
+| :--- | :--- | :--- | :--- |
+| **L1：输入链路连通性** | 固定问题文字与候选答案，**只替换图片或将图片置零**，观察同一回答的 `logprob` 是否变化；检查视觉分支梯度是否非零 | 图像像素真实进入了前向计算并影响打分与反传 | 模型已经真正“看懂”了几何题意 |
+| **L2：图文解题能力** | 在与训练集严格隔离的独立 GeoQA 测试集上自由生成并评测正确率（对照原图 / 换图 / 黑图） | 图像条件策略的解题能力确实提升了 | 论文级大规模 VLM 复现分数 |
 
-## 模型实际上收到了什么
+---
 
-先检查输入比先看 loss 更必要：文件名只是定位资源的信息，模型需要的是解码后的像素及对应元数据。下面沿“图片 → processor → 视觉特征 → 文字概率”的顺序认识组件。
+## 3. 从图像像素到策略梯度：三大核心积木
 
-一个视觉语言模型通常包含视觉编码器、将视觉特征接入语言模型的投影/融合模块，以及生成文字的语言模型。具体结构依模型而异，不能把 LLaVA 和 Qwen-VL 的图像 token 规则混用。接口原理见 [LLaVA 官方模型文档](https://huggingface.co/docs/transformers/model_doc/llava)。
+### 积木一：图像条件与 Processor 元数据
+一个现代 VLM 通常由三部分组成：**视觉编码器（Vision Encoder）**、**视觉-语言投影/融合模块（Projector）**以及**语言模型解码器（LLM）**。外部图片先由 `processor`（预处理器，不是奖励模型）转换为模型所需的像素张量 `pixel_values` 及结构元数据（如 Qwen2.5-VL 的 `image_grid_thw` 网格信息），与文本 `input_ids` 绑定。
 
-条件策略写成：
-
-```math
-\pi_\theta(y_t\mid x,I,y_{1:t-1}),
-```
-
-其中 I 是图像像素经过 processor 后得到的视觉输入，不是图片路径字符串。Processor 还可能输出图像网格、尺寸等元数据，它们必须随样本一起传递。
-
-## loss 怎样依赖图像
-
-Processor 是把图片与聊天文字转换成模型所需张量的预处理器，不是奖励模型。输入准备好之后，依然是生成回答、用答案校验得到 R、在同一图文组内得到 A，最后才计算下面的概率比与裁剪目标。
-
-对同一 $`(x,I)`$ 生成 G 个答案，校验后得到组优势 $`A_i`$。令：
+条件策略写作：
 
 ```math
-r_{i,t}=\exp\big[\log\pi_\theta(y_{i,t}\mid x,I,y_{i,1:t-1})-\log\pi_{old}(y_{i,t}\mid x,I,y_{i,1:t-1})\big].
+\pi_\theta\bigl(y_t \mid x,\; I,\; y_{1:t-1}\bigr)
 ```
 
-下面 B 是有效回答数，T 是回答的有效生成长度，m 是训练位置 mask，epsilon-l/h 是裁剪幅度。本地使用序列归一化裁剪目标：
+其中 $`I`$ 是解码后的像素张量及配套元数据。不同 VLM 架构的图像占位符与网格切分协议各不相同（可分别对照 [LLaVA 官方文档](https://huggingface.co/docs/transformers/model_doc/llava) 与 [Qwen2.5-VL 官方文档](https://huggingface.co/docs/transformers/model_doc/qwen2_5_vl)），绝不能混用。
+
+### 积木二：图文同组 GRPO 损失与视觉反向传播链路
+对同一个图文条件 $`(x, I)`$ 采样 $`G`$ 条文字回答，按最终答案（如 GeoQA 的正确选项或数值）打分得到终局奖励 $`R_i`$ 与组内优势 $`A_i = (R_i - \bar R)/(\sigma_R + 10^{-4})`$。当前策略与采样旧策略的重要性比率为：
 
 ```math
-L=-\frac1B\sum_i\frac1{T_i}\sum_tm_{i,t}
-\min(r_{i,t}A_i,\mathrm{clip}(r_{i,t},1-\epsilon_l,1+\epsilon_h)A_i).
+r_{i,t} = \exp\Bigl(\log\pi_\theta(y_{i,t} \mid x, I, y_{i,1:t-1}) - \log\pi_{old}(y_{i,t} \mid x, I, y_{i,1:t-1})\Bigr)
 ```
 
-生成文字有直接 token loss，图像作为条件影响这些文字概率。若视觉编码器或投影层可训练，梯度就能经过这条依赖路径到达它们。图像位置 mask=0 并不意味着视觉分支没有梯度；是否冻结参数是另一件事。
+代入本仓库的序列平均裁剪目标（$`m_{i,t} = 1`$ 仅覆盖模型生成的文字回答 Token，$`T_i = \sum_t m_{i,t}`$）：
 
-可以用链式关系理解这一点：文字 loss 依赖回答 logits，logits 依赖视觉特征，视觉特征依赖视觉网络参数。没有直接“预测图片 token”的 loss，仍可能沿这些依赖求出梯度。若视觉参数被显式冻结，计算仍使用图像，只是不更新那部分权重。这与 mask 是两道独立的开关。
+```math
+L_{Vision\text{-}GRPO}(\theta) = -\frac{1}{B}\sum_{i=1}^{B} \frac{1}{T_i}\sum_{t} m_{i,t} \min\left(r_{i,t} A_i,\; \mathrm{clip}(r_{i,t}, 1-\epsilon_l, 1+\epsilon_h) A_i\right)
+```
 
-例如同一道文字题分别配一个锐角图和钝角图，正确答案应随图片变化。最基本检查是固定文字与待评分答案，只替换图片，观察答案 logprob 是否改变。若完全不变，可能图像没有传进模型，也可能当前微型模型/构造样例不敏感；需要继续检查输入与特征，不能直接宣称模型看懂了图。
+**关键澄清：为什么图像占位 Token 的 `mask = 0`，视觉编码器却依然能收到梯度？**  
+用链式法则一眼看透——设视觉分支提取的特征为 $`h_{vis} = f_{\theta_{vis}}(I)`$，文字回答的对数概率 $`\ell_t = \log\pi_\theta(y_t \mid x, h_{vis}, y_{1:t-1})`$ 显式依赖 $`h_{vis}`$，因此：
 
-## 真实代码的四个检查点
+```math
+\frac{\partial L}{\partial \theta_{vis}} = \sum_{t:\, m_t=1} \frac{\partial L}{\partial \ell_t} \cdot \frac{\partial \ell_t}{\partial h_{vis}} \cdot \frac{\partial h_{vis}}{\partial \theta_{vis}}
+```
 
-现在要保证这条条件链在采样、保存、分发和复评四个阶段都没断。只在生成时传入图片、更新时只传文字，同样会得到一个数值正常但意义错误的 ratio。
+* **`mask = 0`** 只是告诉损失函数“不要把图像占位符本身当成语言预测目标”；
+* **是否冻结视觉编码器** 由参数本身的 `requires_grad` 控制。未冻结时，文字答案的梯度顺着上式回传到视觉参数；显式冻结时，视觉特征依然参与前向读图，只是不更新视觉权重。两道开关完全正交！
 
-1. [models.py](../src/agentic_rl/models.py) 的 `VisionPolicy.prompt` 打开真实图片并调用 processor；tiny 路径使用真实小型 LLaVA 结构和 16×16 像素输入。
-2. `single_rollout` 在 [rollout.py](../src/agentic_rl/rollout.py) 中把 `extras` 保存进 `Sample`。
-3. [protocol.py](../src/agentic_rl/verl_backend/protocol.py) 将多模态 extras 随 DataProto 分发；不能只传 `input_ids`。
-4. [actor.py](../src/agentic_rl/verl_backend/actor.py) 的 `forward_data` 在多模态路径重新带入相同像素与元数据打分。
+### 积木三：视觉占位 Token 屏蔽与 `0 × (-inf) = NaN` 防护
+VLM 会在输入 `input_ids` 中插入特殊的图像/视频占位 Token（如 `<image>`，对应 `image_token_index` / `image_token_id` / `video_token_id`）。它们只属于**输入协议**，绝不应在回答阶段被模型生成出来。因此仓库在生成与评分两侧做同步处理：
+1. **生成侧**：调用 `generate(..., suppress_tokens=self.blocked_output_ids)` 禁止采样这些特殊 Token；
+2. **评分侧**：在 `log_softmax` 之前把 `logits[:, self.blocked_output_ids] = -torch.inf`，确保评分分布与采样分布严格一致；
+3. **NaN 防护**：因为前缀 Prompt 里真实存在 `<image>` 占位符，对整条序列做 `gather` 时，这些前缀位置的 `logp` 会正好等于 **`-inf`**！在 IEEE-754 浮点规则下，直接算 `(-inf) * 0.0` 会产生 **`NaN`** 并污染整批 Loss！因此必须在掩码聚合之前先用 `torch.where(active, logp, torch.zeros_like(logp))` 将非训练位置清零。
 
-关键代码摘录：
+---
 
+## 4. 全链路手算：三组核心场景追踪
+
+### 场景一：L1 替图敏感性检验（锐角图 vs 钝角图）
+固定题干“图中角 A 是多少度？”与待评答案 `70°`，只替换输入图片 $`I`$：
+* **原图 $`I_1`$**（另两角 50°、60°）：模型给出答案 `70°` 的对数概率 $`\ell(I_1) = -0.35`$；
+* **换图 $`I_2`$**（另两角 30°、40°）或全零黑图：模型给出同一文本 `70°` 的对数概率 $`\ell(I_2) = -2.10`$；
+* **差值**：$`|\ell(I_1) - \ell(I_2)| = 1.75 \gt 0`$ → 通过 L1 检查，证明像素真实参与了前向打分。若差值严格为 `0.0000`，立刻排查图像张量是否根本没传进模型。
+
+### 场景二：DataProto 丢图导致 Ratio 失真的数值反例
+假设模型权重**一步都还没更新**（理论上重要性比率应当严格等于 **`1.000`**）：
+* Rollout 采样时正确传入原图 $`I_1`$，记录下 `old_logp = -0.40`；
+* Actor 更新前向打分时，如果 `DataProto` 漏传了 `pixel_values`（相当于蒙眼盲猜），算出当前 `logp = -1.60`；
+* 此时计算出的比率为：
+
+```math
+r = \exp\bigl(-1.60 - (-0.40)\bigr) = e^{-1.20} \approx \mathbf{0.301}
+```
+
+参数纹丝未动，比率却直接跌破裁剪下界 `0.80`！这说明采样与更新两侧**条件分布错位**，整个策略更新彻底失去意义。
+
+### 场景三：`0 × (-inf) = NaN` 的现场追踪（tiny LLaVA 的 4 个 `<image>` 位置）
+本地 `--smoke` 使用微型 LLaVA（`16×16` 像素、`patch_size = 8` → `2 × 2 = 4` 个视觉 patch），输入序列最前面固定拼接 4 个 `<image>` 占位 Token（`mask = 0`）：
+* 执行 `logits[:, blocked_output_ids] = -inf` 后，前缀里对应 `<image>` 目标位置的 `logp` 为 **`-inf`**；
+* **错误写法**（直接 `logp * mask`）：位置 `0..3` 触发 `(-inf) * 0.0 = NaN`，求和后整条轨迹的 `loss` 瞬间变成 `NaN`；
+* **正确写法**（先 `torch.where(active, logp, 0.0)` 再聚合）：位置 `0..3` 安全置为 `0.0`，有效文字回答位置正常保留有限对数概率并反传。
+
+---
+
+## 5. 顺着真实代码读一遍（多模态条件链的四个检查点）
+
+确保图像条件在“预处理 → 采样保存 → 分布式打包 → Actor 复评”四个环节一环不掉：
+
+| 检查点 | 文件位置 | 核心函数 / 类 | 核对要点 |
+| :---: | :--- | :--- | :--- |
+| **1. 读图与预处理** | [src/agentic_rl/models.py](../src/agentic_rl/models.py) | `VisionPolicy.prompt` | 打开真实图片并调用 `processor`（tiny 路径使用真实微型 LLaVA + `16×16` 像素） |
+| **2. 采样绑定** | [src/agentic_rl/rollout.py](../src/agentic_rl/rollout.py) | `single_rollout` | 将返回的 `extras`（含 `pixel_values` 等）原样保存在 `Sample.extras` |
+| **3. 分布式分发** | [src/agentic_rl/verl_backend/protocol.py](../src/agentic_rl/verl_backend/protocol.py) | `pack` | 将多模态 `extras` 随 `DataProto` 一起打包分发，绝不能只传 `input_ids` |
+| **4. 复评打分** | [src/agentic_rl/verl_backend/actor.py](../src/agentic_rl/verl_backend/actor.py) | `LabPPOActor.forward_data` | Actor 更新前向时重新带入同一份像素与网格元数据打分 |
+
+### 核心代码片段 1：双路径 `VisionPolicy.prompt`（[models.py](../src/agentic_rl/models.py)）
 ```python
+with Image.open(image_path) as file:
+    picture = file.convert("RGB")
+if self.processor is None:
+    # 离线 CPU tiny LLaVA 路径：4 个 <image> 占位符 + 16x16 RGB 像素张量
+    ids = [self.image_id] * 4 + self.encode(system + "\n" + text + "\nAssistant: ")
+    pixels = torch.tensor(np.asarray(picture.resize((16, 16))).copy(), dtype=torch.float32).permute(2, 0, 1)[None] / 255
+    return ids, {"pixel_values": pixels.to(self.device)}
+
+# 生产 VLM 路径（如 Qwen2.5-VL）：同时返回 input_ids 与 pixel_values / image_grid_thw 等 extras
+rendered = self.processor.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
 inputs = self.processor(text=[rendered], images=[picture], return_tensors="pt").to(self.device)
-return inputs.pop("input_ids")[0].tolist(), {
-    k: v for k, v in inputs.items() if k != "attention_mask"
-}
+return inputs.pop("input_ids")[0].tolist(), {k: v for k, v in inputs.items() if k != "attention_mask"}
 ```
 
-返回的第二部分并不是可有可无的附件，它是重现条件概率所需的模型输入。图像与回答错配，就相当于用另一道题的条件去解释这次行为概率。
+### 核心代码片段 2：双侧占位 Token 屏蔽与 `torch.where` 防护（[models.py](../src/agentic_rl/models.py)）
+```python
+# 1) 生成侧：禁止采样图像/视频占位 Token
+out = self.lm.generate(
+    input_ids=ids, attention_mask=torch.ones_like(ids),
+    suppress_tokens=self.blocked_output_ids, **(extras or {}),
+)
 
-## 图像占位 token 为什么要特别处理
+# 2) 评分侧：同步置 -inf，并在掩码聚合前用 torch.where 清零非训练位置，杜绝 0 * (-inf) = NaN
+logits = out.logits[0, :-1].float().clone()
+logits[:, self.blocked_output_ids] = -torch.inf
+logp = logits.log_softmax(-1).gather(-1, ids[0, 1:, None]).squeeze(-1)
+active = torch.tensor(s.mask[1:], device=self.device).bool()
+outputs.append(torch.where(active, logp, torch.zeros_like(logp)))
+```
 
-输入身份一致之后，再看模型专用的 token 协议。特殊占位符不是普通文字候选，随机小模型却可能尝试生成它；因此需要在生成与评分侧作一致处理，再考虑数值稳定。
+---
 
-某些模型用特殊 image token 在输入中标记视觉位置。这些符号属于输入协议，不应由随机输出阶段随意生成。仓库在生成与评分两侧排除相同的视觉专用输出 token，并对非训练位置的 logprob 先置零，再参与 mask 聚合。
+## 6. 动手实验与校验命令
 
-原因是 `0 × (-inf)` 在浮点计算中可能产生 NaN。只说“有 mask，最后乘零就好了”并不够，需要保证被屏蔽位置的数值运算也安全。
-
-## 自己检查与评估
-
-本章适合将验证拆成两层：首先证实像素确实参与计算，然后再测模型是否会正确使用图像。前者可用替图与梯度检查，后者必须使用独立视觉任务与正确答案。
+`--smoke` 在 CPU 上运行随机初始化的微型 LLaVA，专门用于验证像素链路、视觉分支梯度与检查点重载；常规配置 [config.yaml](config.yaml) 使用 `Qwen/Qwen2.5-VL-3B-Instruct` 与 [GeoQA 数据集](https://huggingface.co/datasets/hz2475/geoQA)（保留官方划分 `train = 3503, test = 759`，`dev` 未混入）：
 
 ```bash
+# 激活环境
+source .venv/bin/activate
+
+# 1. 默认教学入口：运行 Vision-GRPO 的 verl 路径（2 个 CPU worker）
 .venv/bin/arl train 10-vision-grpo/verl.yaml --smoke --verl-workers 2
+
+# 2. 等价薄入口
+python 10-vision-grpo/train.py --smoke
+
+# 3. 原生逐行对照路径（可在 trajectories.jsonl 查看 token、mask 与 old_logp）
+python 10-vision-grpo/train.py --smoke --backend native
+
+# 4. 独立评测（把 RUN_NAME 替换为终端输出的实际目录名）
+RUN_DIR="runs/RUN_NAME"
+python 10-vision-grpo/eval.py --checkpoint "$RUN_DIR/checkpoint-final" --limit 32
 ```
 
-`--smoke` 使用随机微型视觉模型，便于检查像素输入、视觉分支梯度与检查点重载。常规配置使用 Qwen2.5-VL，按独立题目的答案评估模型。[模型配置](config.yaml) · [GeoQA 数据](https://huggingface.co/datasets/hz2475/geoQA) · [数据准备](../docs/DATA.md)
+**推荐消融实验**：在相同的 GeoQA 测试题上，分别对照**原图 / 替换无关图 / 全零黑图**三组输入的正确率与平均 `logprob`，即可清晰区分“真看图解题”与“纯靠文本猜选项”。
 
-练习：文本和图片都相同，只在 DataProto 传输时漏掉 `pixel_values`，保存下来的 old logprob 还能与训练时 current logprob 比吗？答案：不能，它们对应的条件分布不同。
+---
 
-如果准确率一直不变，固定问题和回答，只替换图片，比较同一 token 的 logprob。再检查视觉分支是否收到梯度，可以区分“模型没有读到图”和“模型读到了图但答错了”。
+## 7. 实战四大陷阱
 
-## 新手自测与资料
+1. **陷阱一：采样带图、更新丢图（`extras` 断链）**  
+   如场景二所算，只要 `pixel_values` 或 `image_grid_thw` 在 `DataProto` 打包或 microbatch 切分时丢失，就会让 `logp` 与 `old_logp` 条件错位，导致 `policy/ratio` 异常飙升或暴跌。
+2. **陷阱二：只在生成侧禁用了 `<image>`，评分侧忘了同步置 `-inf`**  
+   两边词表支撑集不一致会引入系统性的对数概率偏差，破坏重要性采样的精确对齐。
+3. **陷阱三：以为“有 mask 乘 0 就万事大吉”，未先处理 `-inf`**  
+   遇到 `-inf * 0.0` 直接炸出 `NaN`，务必先用 `torch.where` 在乘法之前清理非训练位置。
+4. **陷阱四：准确率不涨时不区分“没读到图”和“读到图但答错”**  
+   遇到瓶颈时，先做 L1 替图 `logprob` 检验与视觉分支梯度范数检查，定位问题究竟出在输入管线还是策略能力本身。
 
-练习：视觉编码器冻结，是否说明模型没有看图？不是，冻结控制更新，不控制是否输入图像。四个候选误用了不同图片，奖励还能直接组内标准化吗？不应如此，它们已不是同一条件的重复尝试。
+---
 
-实际 Qwen2.5-VL 的图像与 processor 接口可看 [官方模型文档](https://huggingface.co/docs/transformers/model_doc/qwen2_5_vl)，与本地 tiny LLaVA 路径分别核对。不同结构的网格、尺寸和占位符约定不应混用；本章流程讲的是依赖关系，而不是规定所有 VLM 的内部结构完全一致。
+## 8. 复习精要速查卡（Cheat Sheet）
+
+| 核心术语 / 机制 | 数学定义 / 工程约定 | 核心算法与工程意义 | 代码位置 |
+| :--- | :--- | :--- | :--- |
+| **图文条件策略** | $`\pi_\theta(y_t \mid x, I, y_{1:t-1})`$ | 策略以真实像素张量与网格元数据为条件，而非文件名 | `models.py -> VisionPolicy.prompt` |
+| **L1 vs L2 验证** | L1：替图看 `logprob`；L2：独立测试集看正确率 | 先证实像素链路连通，再评估视觉推理能力 | `tests/test_mechanisms.py` · `eval.py` |
+| **视觉梯度回传** | $`\partial L/\partial\theta_{vis} = \sum (\partial L/\partial\ell_t)(\partial\ell_t/\partial h_{vis})(\partial h_{vis}/\partial\theta_{vis})`$ | 图像位 `mask = 0` 不阻断视觉编码器接收梯度 | `models.py` · `actor.py` |
+| **占位符双侧屏蔽** | `suppress_tokens` + `logits[:, blocked] = -inf` | 保持生成与评分分布一致，阻止输出协议占位符 | `models.py -> generate / score` |
+| **NaN 数值防护** | `torch.where(active, logp, 0.0)` | 杜绝非训练占位位置的 `0 × (-inf) = NaN` | `models.py -> VisionPolicy.score` |
+
+---
+
+## 9. 新手自测：你能讲清楚这些原理吗？
+
+在进入下一篇（「蒸馏与应用」篇，11 General OPD）之前，先不看解析检验以下四个问题：
+
+1. **文本和图片都完全相同，只在 `DataProto` 传输给 Actor 时漏掉了 `pixel_values`，保存下来的 `old_logp` 还能与训练时的 `current_logp` 算比率吗？**  
+   *解析*：**不能**。`old_logp` 是在有图条件 $`(x, I)`$ 下算出的，而漏图后的 `current_logp` 对应无图条件 $`(x)`$，两者条件分布不同，算出的比率即使权重未更新也会严重偏离 `1.0`。
+2. **如果我们在配置里把视觉编码器的参数全部冻结（`requires_grad = False`），是不是意味着模型在推理和训练时就“没有看图”了？**  
+   *解析*：**不是**。冻结参数只控制是否更新视觉编码器的权重，并不阻止图像像素进入前向计算产生视觉特征；语言模型与投影层依然会读取视觉特征来决定回答概率。
+3. **同一道文字题的 4 条候选回答，不小心分别配了 4 张不同的图片，它们的终局奖励还能直接放进同一组做 GRPO 组内标准化吗？**  
+   *解析*：**不应如此**。同题文字配不同图片属于 4 道完全不同的图文条件问题（难度与正确答案都可能不同），混在一起求均值和标准差会破坏组相对优势的公平基准。
+4. **为什么在 `VisionPolicy.score` 中已经有了 `mask`，还必须在乘以 `mask` 之前额外写一行 `torch.where(active, logp, 0.0)`？**  
+   *解析*：因为评分侧把 `<image>` 等占位 Token 的 logits 设成了 `-inf`，而输入前缀里恰好包含这些占位符，导致对应位置的 `logp` 为 `-inf`。直接用浮点乘法算 `(-inf) * 0.0` 会产生 `NaN` 污染整个 Loss，必须先用 `torch.where` 将非训练位置清零。
+
+---
+
+**延伸资料：** 生产路径的 Qwen2.5-VL 处理器与多模态接口详见 [Qwen2.5-VL 官方文档](https://huggingface.co/docs/transformers/model_doc/qwen2_5_vl)，离线 tiny 路径的 LLaVA 架构详见 [LLaVA 官方文档](https://huggingface.co/docs/transformers/model_doc/llava)。不同 VLM 的图像网格、尺寸与占位符约定不可混用。
 
 <!-- NAV:BOTTOM:BEGIN -->
 [← 上一章：09 ALFWorld：有状态环境中的策略学习](../09-alfworld/TUTORIAL.md) · [全书目录](../docs/CHAPTERS.md) · [本篇目录](../docs/families/02-tools-multimodal.md) · [下一章：11 General OPD：学生采样与教师反馈 →](../11-general-opd/TUTORIAL.md)
