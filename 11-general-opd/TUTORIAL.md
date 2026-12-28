@@ -4,135 +4,238 @@
 [← 上一章：10 Vision-GRPO：图像条件下的策略学习](../10-vision-grpo/TUTORIAL.md) · [全书目录](../docs/CHAPTERS.md) · [本篇目录](../docs/families/03-distillation.md) · [下一章：12 OPSD：特权信息与自教师 →](../12-opsd/TUTORIAL.md)
 <!-- NAV:TOP:END -->
 
-[学习路线](../docs/LEARNING_PATH.md) · [运行说明](README.md) · [医疗调度案例](../11-general-opd/TUTORIAL.md) · [OPSD](../12-opsd/TUTORIAL.md)
+[学习路线](../docs/LEARNING_PATH.md) · [OPSD](../12-opsd/TUTORIAL.md) · [数据说明](../docs/DATA.md) · [运行说明](README.md)
 
-**本章是蒸馏分支的概念入口**（先于医学配方）。默认后端：verl。
+**本章是「蒸馏与应用」篇的概念入口，默认后端为 verl（`verl.yaml`）。** 建议从本章直接切入蒸馏分支，不必强求先读完工具与具身章节。
 
-**先回答两个问题，再谈 reverse KL：**
+**本章学习任务：** 彻底分清“学生采样 + 教师复评（On-Policy Distillation）”与普通 SFT / 离线蒸馏的本质差别；从全词表反向 KL 出发推导出本地采用的逐 Token 采样代理目标 $`L_{OPD}`$，理解为什么 `old_logp`、`teacher_logp` 与 `gap` 必须停止梯度，并顺着 `losses.py`、`trainers.py` 与 `verl_backend` 核对词表与前缀对齐机制。
 
-1. **谁生成了训练动作？** —— 当前 **Student** 自己采样（on-policy）。
-2. **谁给反馈、反馈什么？** —— **Teacher** 对**同一历史、同一 token** 给 logprob；不是重写答案。
+---
 
-| 量 | 角色 | 本批是否更新 |
-| --- | --- | --- |
-| old_logp | 采样时学生 | 固定快照 |
-| current_logp | 正在训练的学生 | **可训练** |
-| teacher_logp | 冻结教师复评 | 固定、停止梯度 |
-| 精确全词表 KL | 分析目标 | 本地**不**存全词表；只用采样 token 估计 |
+想象学骑车：只站在一旁看教练骑得又稳又快，未必能教会你在自己车身歪斜、快摔倒的那一刻该如何把车头拉正。**OPD（On-Policy Distillation，在线策略分布上的蒸馏）**的出发点正是如此——先回答下面两个核心问题，再看公式：
 
-想象学骑车：只看老师骑得很好，不一定能教会你在自己快摔倒的位置怎样调整。OPD 的出发点类似：由学生生成自己的回答，再让教师对学生实际访问的历史、实际选中的 token 提供反馈。
+1. **谁生成了训练动作？** —— 当前 **Student** 自己采样生成回答（on-policy，指采样自当前学生策略，不指联网）；
+2. **谁给反馈、反馈什么？** —— 冻结的 **Teacher** 对**同一历史、同一串学生 Token** 计算对数概率，**而不是**由教师另写一段参考答案。
 
 ![学生生成 token 串，冻结教师对同一串 token 评分，再把逐 token 信号送回学生](../docs/assets/algorithms/general-opd.png)
 
-图中 Teacher 手里的 token 和 Student 写出的 token 是同一份。这里的训练答案不是教师另写一遍；概率高低也不等于教师提供了可验证的真值。
+图中 Teacher 手里拿的 Token 串与 Student 写出的 Token 串是**完全同一份**。同时注意边界：教师给出的概率高低反映的是教师偏好，并不自动等价于可验证的数学真值。
 
-## 从“模仿答案”到“在自己的错误上接受指导”
+---
 
-OPD 是 **On-Policy Distillation，在线策略分布上的蒸馏**。Distillation（蒸馏）是让学生的输出分布接近教师；on-policy 指训练用的回答由当前学生自己生成。这里的“在线”不指联网，也不要求调用外部聊天服务。
+## 1. 为什么需要 On-Policy Distillation？（解决暴露偏差）
 
-普通监督学习总让学生沿给定示范的前缀走，例如参考解一直正确写到“所以 18”。真实生成时学生可能先写出“3+6”，随后面对的历史从未在示范里出现过。这种训练所见历史与实际生成历史不一致的问题，促使我们让学生先尝试，再在它实际走到的位置上问教师意见。教师仍可能不能挽救错误前缀，但至少监督发生在学生真的访问过的条件上。
+普通监督微调（SFT）或离线教师蒸馏，总是让学生沿着别人写好的完美示范前缀走，例如标准解一路正确写到“所以是 18”。但到了真实推理阶段，学生自己很可能先写出“3 + 6”，随后面对的是示范数据里**从未出现过的错误前缀**——这就是经典的**暴露偏差（Exposure Bias）**。
 
-所谓“软监督”也需要说清：标签“正确 token 是 18”只指定一个目标；教师分布还能告诉我们它给 18、9 和其他候选各多少概率。本仓库为降低保存与计算量，使用学生采中 token 的教师 logprob，而不是把完整词表分布都存下来。它是采样监督，不能把每次 loss 当成精确的整词表距离。
+OPD 的解法直截了当：**让学生自己先生成，再在它真实访问过的历史上下文上请教师逐 Token 给出概率意见。** 教师也许无法彻底挽救已经写歪的前缀，但监督信号至少精准作用在了学生真正走到的状态分布上。
 
-## 先与 SFT、普通蒸馏区分
+同时要分清“全词表软监督”与“采样单 Token 估计”的工程权衡：如果把教师在每个位置对整个词表（数万～十余万维）的概率分布全部存下来，显存与通信开销极大；因此本仓库仅保存**学生实际采中那个 Token 的教师对数概率**，用采样估计近似反向 KL。
 
-现在用“谁生成被训练的回答”区分方法，就不容易把“有教师”与“教师生成数据”混为一谈。SFT 的全称是 Supervised Fine-Tuning，监督微调。
+---
 
-| 方法 | 训练轨迹来自谁 | 学生主要学什么 |
-| --- | --- | --- |
-| SFT | 固定示范数据 | 提高给定示范 token 的概率 |
-| 教师生成后离线蒸馏 | 教师预先生成 | 模仿教师的轨迹 |
-| 本章 OPD | 当前学生自己采样 | 在学生访问的历史上调整 token 分布 |
+## 2. 架构对比：SFT vs 离线蒸馏 vs General OPD vs GRPO
 
-学生自采样与在其轨迹上接受教师监督，是 [GKD 工作](https://arxiv.org/abs/2306.13649)讨论的核心方向；reverse KL 的蒸馏动机可参考 [MiniLLM](https://arxiv.org/abs/2306.08543)。下面用一个采样 token 算出教师对这次选择给了多大的修正。
+先从“谁生成轨迹”与“谁提供监督”两个维度，把四类常见方法彻底拉开差距：
 
-## 教师究竟给出什么信号
+| 机制维度 | SFT（监督微调） | 离线蒸馏（教师造数据） | General OPD（本章） | GRPO（第 03 章） |
+| :--- | :--- | :--- | :--- | :--- |
+| **训练轨迹来自谁** | 固定人工/标准示范 | 教师预先离线生成 | **当前学生自己在线采样** | 当前策略自己在线采样 |
+| **监督信号来源** | 固定示范词的极大似然 | 模仿教师轨迹（或全词表 KL） | **冻结教师对学生同 Token 的 logprob 复评** | 规则/环境终局奖励与组内优势 |
+| **是否需要 Verifier** | 不需要 | 不需要 | **不需要**（每步自带密集 Token 信号） | 需要可验证奖励函数 |
+| **是否要求相同词表** | 不涉及 | 仅文本 SFT 时不要求 | **Token 级复评严格要求词表一致** | 不涉及 |
+| **核心风险** | 暴露偏差 | 暴露偏差 + 教师分布过拟合 | 弱教师误导；词表/位置错位 | 稀疏奖励、退化组 |
 
-教师不会替你把梯度写进学生参数；它提供概率，loss 再把概率差转成方向。KL 是 Kullback–Leibler divergence（KL 散度），衡量分布差异。本章说 reverse KL，明确指学生 p 在前、教师 q 在后。顺序重要，因为平均时使用的是前一份分布。
+同时牢记本章代码里出现的四个核心量各自的角色：
 
-例如同一历史只有两个候选，学生给 `[0.8,0.2]`，教师给 `[0.5,0.5]`。学生过于偏爱第一个候选、低估第二个。采到第一个时 log(0.8/0.5)>0，loss 倾向降低它；采到第二个时 log(0.2/0.5)<0，倾向提高它。两种反馈按学生采样频率汇总，才对应下面的分布目标。
+| 核心张量 / 量 | 所属角色 | 本次更新是否求导 |
+| :--- | :--- | :---: |
+| `old_logp` | 采样那一刻的学生策略快照 | **固定（`detach`）** |
+| `current_logp` | 正在训练的当前学生策略 | **可训练（梯度唯一入口）** |
+| `teacher_logp` | 冻结教师在同一历史下的复评 | **固定（`@torch.no_grad()` + `detach`）** |
+| 精确全词表 KL | 理论分析目标 | 本地不存全词表，仅作采样估计 |
 
-在固定历史 h 上，学生分布为 p，冻结教师分布为 q。反向 KL 定义为：
+---
 
-```math
-D_{KL}(p\|q)=\sum_v p(v\mid h)\log\frac{p(v\mid h)}{q(v\mid h)}.
-```
+## 3. 数学推导：从全词表 Reverse KL 到逐 Token 采样 Surrogate
 
-v 遍历词表；这条式子是分布层面的目标。全词表求和很贵，本地实现只记录学生采到的 token。ell、ell-old、ell-T 分别是当前学生、采样时学生与教师对相同 token 的 logprob；sg 表示停止梯度，即反传时把反馈当常量：
-
-```math
-d_t=\mathrm{sg}(\ell^{old}_t-\ell^T_t),\qquad
-r_t=\exp(\ell_t-\mathrm{sg}(\ell^{old}_t)).
-```
-
-固定历史下，KL 的 score-function 梯度中可写出 $`\mathbb{E}_p[(\log p-\log q)\nabla\log p]`$；额外的常数 1 项期望梯度为零。由此得到本章采用的局部 token 采样 surrogate：
-
-```math
-L_{OPD}=\frac{\sum_t m_t r_t d_t}{\sum_t m_t}.
-```
-
-m 在学生生成位置取 1、题目和补齐位置取 0，分母统计有效位置。这里的 r 是概率比，d 是固定的学生与教师 logprob 差。这是学生轨迹上的 token 级近似训练目标。长序列中历史分布也会随策略改变，因此不要把这个简式称为任意多轮序列 KL 的完整无偏梯度，更不要与全词表 KL 数值混为一谈。
-
-## 一个数字就能看清更新方向
-
-上节从分布写到了采样 surrogate（用于提供更新方向的替代目标）。现在固定一个实际采到的 token，检查导数。注意本节只展示局部方向；共享网络还会同时受到其他 token 的梯度影响。
-
-学生采到了 token“18”，采样时概率为 0.2，教师在相同历史下给它 0.4：
+### 积木一：为什么选用 Reverse KL（学生 $`p`$ 在前、教师 $`q`$ 在后）？
+在固定前缀历史 $`h`$ 上，记当前学生分布为 $`p_\theta(\cdot \mid h)`$，冻结教师分布为 $`q(\cdot \mid h)`$。**反向 KL 散度（Reverse KL）**定义为按**学生分布**求期望：
 
 ```math
-d=\log(0.2)-\log(0.4)=\log(0.5)\approx-0.6931.
+D_{KL}(p_\theta \parallel q) = \sum_{v \in \mathcal{V}} p_\theta(v \mid h) \log \frac{p_\theta(v \mid h)}{q(v \mid h)}
 ```
 
-刚开始更新时当前策略等于采样策略，r=1，因而 $`\partial L/\partial\ell=rd=-0.6931`$，梯度下降推动学生提高该 token 的概率。
+顺序至关重要（可参阅 [GKD](https://arxiv.org/abs/2306.13649) 与 [MiniLLM](https://arxiv.org/abs/2306.08543)）：
+* **正向 KL（$`D_{KL}(q \parallel p_\theta)`$）**按教师分布求期望，迫使学生覆盖教师的所有模式（mode-covering），容量较小的学生容易把概率摊薄、生成空洞词；
+* **反向 KL（$`D_{KL}(p_\theta \parallel q)`$）**按学生自己采样的分布求期望，精准惩罚学生高估但教师不看好的错误模式（mode-seeking），天然契合 on-policy 采样。
 
-若教师只给 0.1，则 d=+0.6931，方向反转。它反映“学生相对教师是否过度偏好这个 token”，不是直接回答它是否数学正确。
+### 积木二：Score-Function 梯度推导（常数 `+1` 项如何消失？）
+对固定历史 $`h`$ 下的 $`D_{KL}(p_\theta \parallel q)`$ 关于学生参数 $`\theta`$ 求导（教师 $`q`$ 冻结，与 $`\theta`$ 无关）：
 
-一次只采到 d=-0.6931，不违反 KL 非负：KL 非负是对整个分布求期望的性质，有限样本平均可以为负，训练 surrogate 也可以为负。
+```math
+\nabla_\theta D_{KL}(p_\theta \parallel q)
+= \sum_{v} \nabla_\theta p_\theta(v)\left(\log\frac{p_\theta(v)}{q(v)} + 1\right)
+= \sum_{v} p_\theta(v)\left(\log p_\theta(v) - \log q(v)\right)\nabla_\theta \log p_\theta(v) + \underbrace{\nabla_\theta \sum_{v} p_\theta(v)}_{=\, \nabla_\theta 1 \,=\, 0}
+```
 
-## 为什么一定要停止梯度
+常数 `+1` 项的期望梯度严格为 **0**！因此反向 KL 的精确 score-function 梯度就是：
 
-数值方向正确还不够，同一个公式若允许梯度穿过不同分支，就会变成不同算法。sg 是 stop-gradient（停止梯度），意思是该值参与乘法，但本次反传不求它对参数的导数。Teacher、old 和 gap 提供固定反馈，current 概率提供可训练路径。
+```math
+\nabla_\theta D_{KL}(p_\theta \parallel q) = \mathbb{E}_{v \sim p_\theta}\Bigl[\bigl(\log p_\theta(v) - \log q(v)\bigr)\,\nabla_\theta \log p_\theta(v)\Bigr]
+```
 
-教师参数冻结；old 概率在更新前固定；差值 d 也固定。更新后重新计算的是 current logprob。若每个 optimizer micro-step 又重算 old，ratio 总会被拉回 1；若误让 d 反传，又增加了设计之外的梯度路径。
+### 积木三：重要性采样与 Stop-Gradient 代理损失 $`L_{OPD}`$
+实际训练时，样本来自更新前的学生快照 $`\pi_{old}`$。令 $`\ell_t, \ell_t^{old}, \ell_t^T`$ 分别表示当前学生、采样快照学生与冻结教师对第 $`t`$ 个生成 Token 的对数概率，构造固定反馈差值 $`d_t`$ 与重要性比率 $`r_t`$（$`\mathrm{sg}`$ 表示停止梯度）：
 
-打开 [losses.py](../src/agentic_rl/losses.py) 的 `opd_loss`，核心代码摘录如下：
+```math
+d_t = \mathrm{sg}\bigl(\ell_t^{old} - \ell_t^T\bigr), \qquad
+r_t = \exp\bigl(\ell_t - \mathrm{sg}(\ell_t^{old})\bigr)
+```
 
+在学生有效生成位置（$`m_t = 1`$，Prompt 与 Padding 位置 $`m_t = 0`$）上取 Token 级平均，得到本地采用的代理损失：
+
+```math
+L_{OPD}(\theta) = \frac{\sum_t m_t\, r_t\, d_t}{\sum_t m_t}
+```
+
+求导即得 $`\frac{\partial L_{OPD}}{\partial \ell_t} \propto r_t d_t`$：在更新起点 $`\pi_\theta = \pi_{old}`$ 时 $`r_t = 1`$，精确对齐上述 score-function 梯度方向！
+
+> [!IMPORTANT]
+> **严谨边界提醒：**  
+> 1. 长序列中前缀历史 $`h_t`$ 本身也随策略演变，因此 $`L_{OPD}`$ 是逐 Token 的局部采样代理目标，不要将其误称为任意多轮序列 KL 的完整无偏梯度；  
+> 2. **单样本 $`d_t`$ 或有限批平均 $`L_{OPD}`$ 完全可以为负！** KL 非负是对整个词表求期望的性质，绝不能因为日志里的采样估计出现负数就误判公式写错。
+
+---
+
+## 4. 全链路手算：三组核心数值追踪
+
+### 场景一：二元词表下的全分布 KL vs 单次采样反馈
+假设固定历史下词表只有两个候选词，学生分布 $`p = [0.8, 0.2]`$，教师分布 $`q = [0.5, 0.5]`$（学生过度偏爱第 1 个词、低估了第 2 个词）：
+* **精确全词表反向 KL**：
+  $`0.8 \ln(0.8/0.5) + 0.2 \ln(0.2/0.5) = 0.8 \times 0.4700 + 0.2 \times (-0.9163) = 0.3760 - 0.1833 = \mathbf{+0.1927} \gt 0`$；
+* **若本次采中第 1 个词（学生高估）**：$`d = \ln(0.8/0.5) = \mathbf{+0.4700} \gt 0`$，梯度下降压低该词概率；
+* **若本次采中第 2 个词（学生低估）**：$`d = \ln(0.2/0.5) = \mathbf{-0.9163} \lt 0`$（单样本为负！），梯度下降推高该词概率。
+
+### 场景二：单 Token 梯度方向正反对照（以 Token `18` 为例）
+学生以采样概率 `0.2` 生成了 Token `18`，更新初始 $`r = 1`$：
+
+| 场景 | 学生概率 $`p^{old}`$ | 教师概率 $`q`$ | 差值 $`d = \ln(p^{old}/q)`$ | 导数 $`\partial L / \partial \ell = r d`$ | 梯度下降更新方向 |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **教师更支持 `18`** | `0.2` | **`0.4`** | $`\ln(0.5) \approx \mathbf{-0.6931}`$ | **`-0.6931`** | **推高** `18` 的概率 |
+| **教师更反对 `18`** | `0.2` | **`0.1`** | $`\ln(2.0) \approx \mathbf{+0.6931}`$ | **`+0.6931`** | **压低** `18` 的概率 |
+| **师生完全一致** | `0.2` | **`0.2`** | **`0.0000`** | **`0.0000`** | **无梯度**（零反馈） |
+
+### 场景三：最便宜的正确性自检——同权重教师
+让教师与学生加载完全相同的权重、相同的输入上下文并关闭 dropout：理论上每个有效位置都满足 $`\ell_t^{old} \equiv \ell_t^T \implies d_t \equiv 0`$，初始损失与梯度必须严格为 **0**。若实测明显偏离 0，先排查 **Token 位置错位、采样支持集/温度差异、或 `eval()` / `train()` 模式不一致**，再怀疑优化公式。
+
+---
+
+## 5. 顺着真实代码读一遍（符号等价性与精确对齐）
+
+读 OPD 代码时，盯紧两件事：**stop-gradient 是否加全**，以及**教师与学生的词表、前缀和预测位置是否逐位对齐**。
+
+| 训练后端 | 核心实现位置 | 损失与符号约定 | 数学等价性说明 |
+| :--- | :--- | :--- | :--- |
+| **Native（原生 PyTorch）** | [losses.py](../src/agentic_rl/losses.py) `opd_loss` · [trainers.py](../src/agentic_rl/trainers.py) `teacher_logprobs` | `gap = old_logp - teacher_logp`，最小化 `+ratio * gap` | 逐行直接对应公式 $`L_{OPD}`$ |
+| **verl（默认主路径）** | [algorithms.py](../src/agentic_rl/verl_backend/algorithms.py) · [verl losses.py](../src/agentic_rl/verl_backend/losses.py) `lab_opd` | `advantages = teacher_log_probs - old_log_probs`（即 `-gap`），最小化 `-ratio * advantages` | **负负得正，与 Native 严格等价！**注意此处的 `advantages` 不是 GRPO 组内标准化 |
+
+### 核心代码片段 1：为什么必须停止梯度（[losses.py](../src/agentic_rl/losses.py)）
 ```python
-gap = old_logp.detach() - teacher_logp.detach()
-loss = masked_mean((logp - old_logp.detach()).exp() * gap, mask)
+def opd_loss(logp, old_logp, teacher_logp, mask):
+    """Sampled reverse-KL score-function estimator on student-generated tokens."""
+    gap = old_logp.detach() - teacher_logp.detach()
+    loss = masked_mean((logp - old_logp.detach()).exp() * gap, mask)
+    return loss, masked_mean(gap, mask).detach()
 ```
+注意：`old_logp`、`teacher_logp` 与 `gap` 全部固定不求导，唯一保留计算图的是当前学生的 `logp`。如果每个 micro-step 都重算 `old_logp`，比率会被强行拉回 `1`；如果漏掉 `gap` 的 `.detach()`，则会引入设计之外的二次梯度路径。
 
-verl 路径采用等价的符号约定：在 [algorithms.py](../src/agentic_rl/verl_backend/algorithms.py) 中设置 `advantages = teacher_log_probs - old_log_probs`，再由 `lab_opd` 最小化 `-ratio * advantages`。负号抵消后与上式相同。看到变量名 `advantages` 时，应追踪它的来源，不能认定这里也做了 GRPO 组内标准化。
+### 核心代码片段 2：词表校验与前缀错位对齐（[trainers.py](../src/agentic_rl/trainers.py)）
+```python
+@torch.no_grad()
+def teacher_logprobs(teacher, student, samples, rows, privileged=None):
+    if teacher.tokenizer.get_vocab() != student.tokenizer.get_vocab():
+        raise ValueError("Token-level OPD requires identical student/teacher vocabularies")
+    result = []
+    for s, row in zip(samples, rows, strict=True):
+        ...  # General OPD 直接复用学生前缀 ids = s.tokens[:s.prompt_length]
+        suffix = s.tokens[s.prompt_length :]
+        t = Sample(ids + suffix, [0.0] * len(ids) + s.mask[s.prompt_length :], len(ids))
+        lp, _, _ = teacher.score([t])
+        # 关键：将教师评分精确对齐回学生 completion 的坐标位置
+        aligned = torch.zeros(len(s.tokens) - 1, device=student.device)
+        aligned[s.prompt_length - 1 :] = lp[0, len(ids) - 1 :].to(student.device)
+        result.append(aligned)
+    return torch.nn.utils.rnn.pad_sequence(result, batch_first=True)
+```
+这段对齐代码不仅保证了 General OPD 下学生与教师逐 Token 精准对齐，也为下一章 [12 OPSD](../12-opsd/TUTORIAL.md)（教师前缀多了特权 `solution`、长度与学生前缀不同）做好了坐标映射准备！
 
-## 代码阅读的重点是对齐
+---
 
-现在有两份概率账本，要相减首先得保证它们记录同一行为。“教师读到了学生回答”还不够，token IDs、前缀条件、预测位置与 mask 都必须对应。下一步读实现时，先查这些身份信息，再查 loss 是否下降。
+## 6. 动手实验与校验命令
 
-先读 [trainers.py](../src/agentic_rl/trainers.py) 的 `teacher_logprobs`。它检查教师与学生 vocabulary 相同，保留学生 completion IDs，只对教师上下文进行必要构造，然后把评分移回学生 token 位置。`@torch.no_grad()` 阻止教师复评建训练图。
-
-接着读 [models.py](../src/agentic_rl/models.py) 的 `Policy.score` 与 [protocol.py](../src/agentic_rl/verl_backend/protocol.py) 的 `pack`。需要核对三个事实：实际 token ID 相同，概率对应预测这个 token 的前一个位置，mask 排除 prompt 和 padding。
-
-同一个自然语言词在不同 tokenizer 下可能拆成不同 token；单纯“输出字符串相同”无法保证逐 token 蒸馏成立。词表相等是本地保护条件，实践中还要确认 tokenizer 的规则、特殊 token 与模板兼容。
-
-## 动手练习与诊断
-
-最便宜的正确性检查是先让教师与学生完全相同：若输入也相同，反馈应消失；再有意改变教师概率，方向应符合前面的数字例子。跑完整训练前，先能解释这两个极端情况。
+本章常规配置 [config.yaml](config.yaml) 使用 `Qwen/Qwen2.5-0.5B-Instruct` 作为 Student、`Qwen/Qwen2.5-1.5B-Instruct` 作为冻结 Teacher（共享同一套 Qwen2.5 词表），训练数据来自 [DeepMath-103K](https://huggingface.co/datasets/zwhe99/DeepMath-103K) 子集：
 
 ```bash
+# 激活环境
+source .venv/bin/activate
+
+# 1. 默认教学入口：运行 General OPD 的 verl 路径（2 个 CPU worker）
 .venv/bin/arl train 11-general-opd/verl.yaml --smoke --verl-workers 2
+
+# 2. 等价薄入口
+python 11-general-opd/train.py --smoke
+
+# 3. 原生逐行对照路径（可在 trajectories.jsonl 核对学生 token、mask 与 old_logp）
+python 11-general-opd/train.py --smoke --backend native
+
+# 4. 独立评测（把 RUN_NAME 替换为终端输出的实际目录名）
+RUN_DIR="runs/RUN_NAME"
+python 11-general-opd/eval.py --checkpoint "$RUN_DIR/checkpoint-final" --limit 32
 ```
 
-练习：让教师和学生权重相同、上下文相同、dropout 关闭，理论上刚开始的 d 应是多少？答案是 0。若明显不是，先查采样温度、支持集、token 对齐和模型模式，再怀疑优化公式。
+---
 
-比较蒸馏效果时，在相同的独立题目上评测教师和学生，同时记录采样 KL。弱教师也可能对错误答案给出高概率，学生与它的差距缩小后，任务得分仍可能下降。
+## 7. 实战四大陷阱
 
-即使 loss 在下降，也要逐位置核对学生采到的 token、学生当时的 logprob 和教师对同一 token 的 logprob。若错开一个位置，模型学到的就是另一个动作的评价。
+1. **陷阱一：跨词表模型硬凑 Token 级 OPD**  
+   同一个英文词或数学符号在不同 tokenizer 下可能被拆成完全不同的子词 ID；仅凭“解码字符串相同”无法逐 Token 相减。本仓库在 `teacher_logprobs` 入口直接校验 `get_vocab()` 相等并拦截错配。
+2. **陷阱二：看到日志里 `distill/sampled_reverse_kl` 或 `loss/total` 为负就怀疑代码有 Bug**  
+   如第 4 节手算所示，采样到学生低估的 Token 时单次估计就是负数；应看多步平均趋势并配合独立评测集准确率综合判断。
+3. **陷阱三：在 verl 路径看到变量名 `advantages` 就误以为做了 GRPO 组内标准化**  
+   在 `algorithms.py` 中，`algo == "opd"` 直接把 `batch["advantages"]` 赋值为逐 Token 的 `(tlp - old).detach()`，没有经过 `group_advantages()`，也无需奖励验证器。
+4. **陷阱四：把“与教师 KL 变小”直接等同于“解题能力提升”**  
+   弱教师或领域外教师也可能给错误答案打高分；评估蒸馏收益时，必须在相同独立测试集上同时评测 Teacher 与 Student 的真实任务得分。
 
-## 新手自测
+---
 
-练习：教师另外生成了一段更好的答案，能直接拿它的逐 token 概率减学生原回答的概率吗？不能，两份 token 与历史不同，不是在比较同一个事件。再解释：教师更支持一个 token，是否证明它正确？不证明，教师也可能犯错。因此能力评估仍要独立判分。
+## 8. 复习精要速查卡（Cheat Sheet）
 
-延伸阅读时，可在 [GKD](https://arxiv.org/abs/2306.13649) 中关注学生生成历史的分布，在 [MiniLLM](https://arxiv.org/abs/2306.08543) 中关注 reverse KL 的选择。本章具体 sampled-token 梯度与停止梯度方式，以链接的本地实现为准，不将两篇论文的完整方法混成同一个配方。
+| 核心术语 / 机制 | 数学定义 / 工程约定 | 核心算法与工程意义 | 代码位置 |
+| :--- | :--- | :--- | :--- |
+| **On-Policy 采样** | 轨迹由当前 Student 自己生成 | 缓解暴露偏差，让教师在学生真实访问的历史上纠偏 | `rollout.py -> single_rollout` |
+| **Reverse KL 方向** | $`D_{KL}(p_\theta \parallel q)`$（学生在前） | 按学生分布求期望，聚焦修正学生高估的错误模式 | `losses.py -> opd_loss` |
+| **采样代理损失** | $`L_{OPD} = \frac{\sum m_t r_t \mathrm{sg}(\ell_t^{old}-\ell_t^T)}{\sum m_t}`$ | 免存全词表分布，用单 Token 采样实现 score-function 梯度 | `losses.py` · `verl_backend/losses.py` |
+| **符号等价关系** | Native `+ratio * (old - tlp)` ⇔ verl `-ratio * (tlp - old)` | 两大后端数学完全一致，仅复用框架符号约定不同 | `verl_backend/algorithms.py` |
+| **词表与位置对齐** | `get_vocab()` 相等 + `aligned[prompt_len - 1:]` | 保证师生对同一历史下的同一 Token ID 评分 | `trainers.py -> teacher_logprobs` |
+
+---
+
+## 9. 新手自测：你能讲清楚这些原理吗？
+
+在进入下一章（12 OPSD：用同一模型的特权信息扮演自教师）之前，先不看解析检验以下四个问题：
+
+1. **让教师与学生使用完全相同的权重、相同的输入上下文并关闭 dropout，理论上刚开始的差值 $`d_t`$ 应该是多少？如果实测明显不为 0，应该先查什么？**  
+   *解析*：理论上严格等于 **`0`**。如果实测不为 0，应依次排查：Token 预测位置是否错位 1 格、采样与评分的模板/支持集是否一致、以及教师和学生是否都处于 `eval()` 关闭 dropout 的一致模式。
+2. **如果教师另外自己生成了一段比学生更好的答案，能否直接拿这段教师答案的逐 Token 概率去减学生原回答的逐 Token 概率？**  
+   *解析*：**绝对不能**。两段回答对应的 Token 序列与前缀历史完全不同，相减不再是对同一事件的概率比较，彻底违背了反向 KL 的数学定义。
+3. **在某一步采样中，教师给学生生成的 Token 打出了比学生更高的概率（$`d_t \lt 0`$），这是否说明该 Token 数学上一定正确？**  
+   *解析*：**不能证明**。教师概率高只说明教师偏好该 Token，但教师本身也可能推理出错；真实解题能力必须通过独立评测集与答案校验器验证。
+4. **为什么 OPD 代码里 `old_logp`、`teacher_logp` 和 `gap` 全部要 `.detach()`，只保留 `current_logp` 的梯度？**  
+   *解析*：在 score-function 估计器中，教师分布冻结、`old_logp` 作为采样分布分母固定、差值 `gap` 作为固定反馈系数提供更新方向；只有 `current_logp` 对应被优化的策略概率密度。如果不停止其它分支的梯度，就会引入偏离反向 KL 推导的错误梯度项。
+
+---
+
+**延伸资料：** 学生自采样轨迹上的蒸馏思想可延伸阅读 [GKD (arXiv:2306.13649)](https://arxiv.org/abs/2306.13649)，反向 KL 蒸馏动机可参阅 [MiniLLM (arXiv:2306.08543)](https://arxiv.org/abs/2306.08543)。本章具体的 sampled-token 代理梯度与停止梯度实现以本仓库源码为准。
 
 <!-- NAV:BOTTOM:BEGIN -->
 [← 上一章：10 Vision-GRPO：图像条件下的策略学习](../10-vision-grpo/TUTORIAL.md) · [全书目录](../docs/CHAPTERS.md) · [本篇目录](../docs/families/03-distillation.md) · [下一章：12 OPSD：特权信息与自教师 →](../12-opsd/TUTORIAL.md)
