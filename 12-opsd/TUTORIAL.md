@@ -4,128 +4,219 @@
 [← 上一章：11 General OPD：学生采样与教师反馈](../11-general-opd/TUTORIAL.md) · [全书目录](../docs/CHAPTERS.md) · [本篇目录](../docs/families/03-distillation.md) · [下一章：13 AgentOPSD：自教师辅助的轮次信用 →](../13-agentopsd/TUTORIAL.md)
 <!-- NAV:TOP:END -->
 
-[学习路线](../docs/LEARNING_PATH.md) · [General OPD 基础](../11-general-opd/TUTORIAL.md) · [运行说明](README.md)
+[学习路线](../docs/LEARNING_PATH.md) · [General OPD 基础](../11-general-opd/TUTORIAL.md) · [数据说明](../docs/DATA.md) · [运行说明](README.md)
 
-**本章默认教学后端：verl（`verl.yaml`）。** 先读 General OPD 的“谁生成、谁反馈”；本章只改**教师的信息条件与权重生命周期**。
+**本章默认教学后端：verl（`verl.yaml`）。** 建议先读 [11 General OPD](../11-general-opd/TUTORIAL.md) 掌握“谁生成、谁反馈”；本章的损失函数形式与 General OPD 完全相同，唯一改变的是**教师的信息条件（特权参考解）与权重生命周期（固定 step-0 副本）**。
 
-**蒸馏分支对照：训练/评估时谁能看到什么**
+**本章学习任务：** 理解为什么无需引入更大的外部教师模型，仅靠训练期的**特权信息差（Privileged Information）**就能让模型自己指导自己；掌握不对称 Prompt 长度下最容易踩坑的 **Token 坐标对齐**，分清 OPSD 与 SFT、General OPD、AgentOPSD 的核心边界，并能顺着 `worker.py` 与 `trainers.py` 核对固定 step-0 自教师的零冗余实现。
 
-| 方法 | 训练轨迹来自 | Student 训练时可见 | Teacher 复评时可见 | Teacher 权重 |
-| --- | --- | --- | --- | --- |
-| SFT | 固定示范 y* | 题目（示范作条件） | （无单独 teacher） | — |
-| 离线教师蒸馏 | 教师生成 | 教师轨迹 | — | 冻结教师 |
-| General OPD | **学生自采样** | 题目 + 自己前缀 | 相同学生 token（无 solution） | 外部/冻结教师 |
-| **OPSD（本章）** | **学生自采样** | 题目 + 自己前缀 | 题目 + **solution z** + 学生前缀 | **固定 step-0** θ₀ |
-| AgentOPSD | 学生 + 环境 | 环境观察历史 | **Skill 文本** + 学生动作 | **当前批更新前**策略 |
+---
 
-评估 Student 时**不得**保留 solution/Skill，否则测的是另一任务。
+很多时候，一个学生独立做数学题会中途卡壳；但如果让同一个学生先看一眼参考答案的推导思路，再回头批改自己刚才写到一半的草稿，它就能准确指出“下一步应该往哪算”。
 
-一个学生独立做题可能卡住，但看过参考解后能解释“这一行为什么应该这样写”。OPSD 将这种信息差用于蒸馏：Student 只看题目；Self-Teacher 看题目加训练期参考 solution，再评价 Student 自己生成的 token。
+**OPSD（On-Policy Self-Distillation，在线自蒸馏）**正是把这种“信息差”变成了密集的逐 Token 监督信号（方法背景见 [Self-Distilled Reasoner](https://arxiv.org/abs/2601.18734)）：Student 解题时只看题目，固定 step-0 的 Self-Teacher 复评时额外看到训练期参考解 `solution`，再对 **Student 自己生成的每一颗 Token** 打出条件概率。
 
 ![两个同起点模型分别只看题目、看题目与参考解；教师反馈返回学生，参考解不直接进入学生输入](../docs/assets/algorithms/opsd.png)
 
-插图里的隔板表示信息边界。教师看过答案不意味着学生在评估时也可以看。方法背景见 [Self-Distilled Reasoner](https://arxiv.org/abs/2601.18734)；下面明确描述本仓库固定 step-0 Teacher 的实现选择。
+插图中间的隔板代表严格的**信息边界**：训练期只允许教师看到参考解，评估学生时必须彻底移除参考解，否则评测的就不再是独立解题能力。
 
-## 为什么一个模型能给自己提供新的监督
+---
 
-OPSD 全称 **On-Policy Self-Distillation，学生自采样的自蒸馏**。On-policy 指轨迹来自正在学习的学生；self-distillation 指教师角色不必来自另一个更大的外部模型。本仓库具体保留开训时的模型作为固定教师，并给它更多训练期信息。
+## 1. 蒸馏分支全景对照：训练与评估时谁能看到什么？
 
-先考虑一个错误方案：同样权重、同样上下文、同样运行条件的两个模型，互相比较 token 概率。它们初始分布相同，没有新的指导信号。OPSD 增加的信息差是 solution，也就是训练数据里的参考解。学生解题时看不到它，教师复评时能看到它。方法利用的是“知道参考解后，可能更容易评价学生写到这里应怎样继续”，而不是“复制模型就自动变强”。
+先用一张总表把整篇蒸馏章节的五个角色彻底分清，避免因为名字相近而混用概念：
 
-这也解释了为什么它和 SFT（Supervised Fine-Tuning，监督微调）不同。SFT 直接预测参考解里的 token；这里被评分的是学生自己写的 token，包括不完美的尝试。参考解只是教师的额外条件。训练期允许教师看解答，评估学生时必须拿掉，否则测的是带答案输入的另一种任务。
+| 方法 | 训练轨迹来自谁 | Student 训练时可见 | Teacher 复评时可见 | Teacher 权重生命周期 |
+| :--- | :--- | :--- | :--- | :--- |
+| **SFT** | 固定示范 $`y^*`$ | 题目（以示范作监督目标） | 无独立 Teacher | — |
+| **离线教师蒸馏** | 教师预先离线生成 | 教师轨迹 | — | 冻结外部教师 |
+| **General OPD（第 11 章）** | **学生自采样** | 题目 + 自己前缀 | 题目 + 相同学生前缀（无 `solution`） | 冻结外部教师 |
+| **OPSD（本章）** | **学生自采样** | 题目 + 自己前缀 | 题目 + **特权 `solution` $`z`$** + 学生前缀 | **固定 step-0 副本 $`\theta_0`$** |
+| **AgentOPSD（第 13 章）** | 学生 + 环境交互 | 环境观察历史 | **特权 `Skill` 文本** + 学生动作 | **当前批更新前快照** |
 
-## “同样参数”不等于“同样概率”
+> [!CAUTION]
+> **评估铁律：**  
+> 无论训练期给 Teacher 提供了 `solution` 还是 `Skill`，在独立评测 Student 时**绝不能**保留这些特权信息！一旦泄漏进测试 Prompt，测出来的就是“照抄答案”，而非策略的真实推理泛化能力。
 
-有了信息差的动机，下面把“谁能看到什么”写进概率条件。x 是题目，z 是参考解，y 的前缀始终是学生真实生成内容。教师权重相同，不代表条件分布相同。
+---
 
-语言模型的概率同时依赖权重与上下文：
+## 2. 为什么“同样参数”也能产生新监督？（特权信息差）
 
-```math
-p_S(y_t)=\pi_\theta(y_t\mid x,y_{1:t-1}),\qquad
-p_T(y_t)=\pi_{\theta_0}(y_t\mid x,z,y_{1:t-1}),
-```
+先拆穿一个常见的直觉误区：如果把同一个模型复制一份，让两个权重相同、上下文相同、运行模式相同的副本互相蒸馏，初始时刻两者的输出分布完全重合，所有位置上的差值 $`d_{i,t} \equiv 0`$——**单纯复制模型绝不会凭空变强**。
 
-z 是参考 solution，$`\theta_0`$ 是开训时的固定权重。即使开始时 $`\theta=\theta_0`$，只要上下文不同，两份分布就可能不同。
-
-例如题目是“17×23 等于多少”。学生生成到“17×20=340，17×3=51，所以总共”时，教师已经看到参考推导，更可能支持正确的后续 token。教师评分的是学生真实写下的路径，而不是要求学生逐字复制 solution。
-
-## loss 与 OPD 相同，改变的是教师条件
-
-条件分布变了，接下来就可以把两份同 token 概率相减，沿用 OPD 的更新方向。sg 表示停止梯度，old 表示生成这一批时的学生；这两个量都不能在批内跟着当前参数变化。
-
-下面 i 编号样本，t 编号 token；ell 与 ell-old 是当前、采样时学生的 logprob，m 在学生生成位置取 1，其他位置取 0。在学生采到的 token 上：
+OPSD 的驱动力来自**条件上下文的不对称**：语言模型的概率分布同时取决于权重和输入前缀。记题目为 $`x`$、训练期参考解为 $`z`$、学生已生成的真实前缀为 $`y_{1:t-1}`$：
 
 ```math
-d_{i,t}=\mathrm{sg}\left[
-\log\pi_{old}(y_{i,t}\mid x_i,y_{i,1:t-1})-
-\log\pi_{\theta_0}(y_{i,t}\mid x_i,z_i,y_{i,1:t-1})\right],
+p_S(y_t) = \pi_\theta(y_t \mid x,\; y_{1:t-1}), \qquad
+p_T(y_t) = \pi_{\theta_0}(y_t \mid x,\; z,\; y_{1:t-1})
+```
+
+即便开训瞬间 $`\theta = \theta_0`$，由于教师上下文里多了特权参考解 $`z`$，两者的条件概率分布就会立刻拉开差距！
+
+举个具体例子：题目是“计算 `17 × 23`”。学生自己写到前缀“先算 `17 × 20 = 340`，`17 × 3 = 51`，所以总共”时，看过参考解的教师虽然用的是同一套初始权重 $`\theta_0`$，却能给出比学生高得多的概率去支持正确续写 `391`。
+
+这也划清了 **OPSD 与 SFT 的本质界线**：
+* **SFT** 强迫学生逐字预测参考解 $`z`$ 里的每一个 Token；
+* **OPSD** 始终只对**学生自己写出的 Token 序列 $`y`$** 评分，参考解 $`z`$ 仅作为教师的条件提示，不直接充当学生的交叉熵目标序列。
+
+---
+
+## 3. 数学目标函数：沿用 OPD 形式，只换教师条件
+
+拿到学生快照概率与特权自教师概率后，损失函数完全沿用第 11 章的逐 Token 反向 KL 采样代理目标（$`\mathrm{sg}`$ 表示停止梯度，$`m_{i,t} = 1`$ 仅覆盖学生有效生成位置）：
+
+```math
+d_{i,t} = \mathrm{sg}\Bigl[\log\pi_{old}(y_{i,t} \mid x_i, y_{i,1:t-1}) - \log\pi_{\theta_0}(y_{i,t} \mid x_i, z_i, y_{i,1:t-1})\Bigr]
 ```
 
 ```math
-L_{OPSD}=\frac{\sum_{i,t}m_{i,t}
-e^{\ell_{i,t}-\ell^{old}_{i,t}}d_{i,t}}{\sum_{i,t}m_{i,t}}.
+L_{OPSD}(\theta) = \frac{\sum_{i,t} m_{i,t}\, \exp\bigl(\ell_{i,t} - \mathrm{sg}(\ell_{i,t}^{old})\bigr)\, d_{i,t}}{\sum_{i,t} m_{i,t}}
 ```
 
-假设学生对某 token 给 0.25、看过解答的教师给 0.5，则 d≈−0.6931，初始 ratio=1 时推动学生提高该 token 概率。若去掉解答后两模型分布完全相同，初始 d=0；这提供了检查信息差是否真的接入的对照。
+这里无需额外的 Value Critic，也无需外部大尺寸教师模型；它与第 11 章 General OPD 拥有完全一致的局部 score-function 梯度解释。
 
-这里是 sampled-token reverse-KL surrogate，局部梯度解释与 [General OPD](../11-general-opd/TUTORIAL.md)一致。没有额外的 value critic，也没有把 solution 当 Student 的 SFT 目标序列。
+---
 
-## 新手最容易忽略的 token 位置
+## 4. 全链路手算：三组核心场景追踪
 
-数学里比较同一个 y 很容易，程序里教师多读了一段 solution，数组位置已经整体后移。若按相同数组下标相减，就可能把学生第一个答案 token 和教师参考解中的 token 比较。下面专门把身份与位置拆开。
+### 场景一：不对称 Prompt 的精确 0-based 坐标对齐
+数学公式里写 $`\ell_{i,t}^{old} - \ell_{i,t}^T`$ 轻描淡写，但落到代码数组里，**因为 Teacher 多拼了一段参考解 `solution`，整个序列整体向右平移了！** 绝不能直接拿两个 `[positions]` 张量按相同下标相减。
 
-假设 Student prompt 长 10，生成 4 个 token。Teacher 因加入 solution，prompt 长 30。要比较的是：
+假设 Student prompt 长 **10**、生成 **4** 个 Token（总长 14）；Teacher 注入 `solution` 后 prompt 长 **30**、拼接同一份 4-Token completion（总长 34）。按 0-based 索引逐位对照：
 
-| 内容 | Student 输入位置 | Teacher 输入位置 |
-| --- | --- | --- |
-| 第一个生成 token | 10 | 30 |
-| 它的预测 logprob 所在位置 | 9 | 29 |
-| 后三个生成 token | 11–13 | 31–33 |
+| 对应内容 | Student 序列索引 | Student 预测 `logp` 下标 | Teacher 序列索引 | Teacher 预测 `logp` 下标 |
+| :--- | :---: | :---: | :---: | :---: |
+| **Prompt（题目 / 题目+参考解）** | `0 .. 9` | 不进 Loss | `0 .. 29` | 不进 Loss |
+| **第 1 个生成 Token** | **`10`** | **`9`** | **`30`** | **`29`** |
+| **第 2～4 个生成 Token** | **`11 .. 13`** | **`10 .. 12`** | **`31 .. 33`** | **`30 .. 32`** |
 
-注意位置从 0 开始。不能直接把两张 `[positions]` 数组相减，必须从各自 prompt 尾部取同一 completion 的概率。
+如果粗心按相同下标相减，就会把学生第 1 个答案词（下标 `9`）和教师参考解里的某个词（下标 `9`）错位相减，彻底毁掉训练信号！正确做法是把 Teacher 的切片 `lp[0, 29:33]` 精准搬回 Student 坐标系的 `aligned[9:13]`。
 
-对应 [trainers.py](../src/agentic_rl/trainers.py) 的 `teacher_logprobs`，关键代码摘录为：
+### 场景二：控制变量消融——无 `solution` vs 有 `solution`（初始步 $`\theta = \theta_0, r = 1`$）
+固定同一条 Student 生成轨迹，只切换 Teacher 是否看到 `solution`：
 
+| 教师条件 | 学生概率 $`p_S`$ | 教师概率 $`p_T`$ | 差值 $`d = \ln(p_S / p_T)`$ | 导数 $`\partial L / \partial \ell`$ | 物理含义 |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **去掉 `solution`（零对照）** | `0.25` | `0.25` | **`0.0000`** | **`0.0000`** | 证实无信息差时反馈归零 |
+| **注入 `solution`（学生写对）** | `0.25` | **`0.50`** | $`\ln(0.5) \approx \mathbf{-0.6931}`$ | **`-0.6931`** | 推高该正确续写词的概率 |
+| **注入 `solution`（学生写歪）** | `0.25` | **`0.10`** | $`\ln(2.5) \approx \mathbf{+0.9163}`$ | **`+0.9163`** | 压低该错误续写词的概率 |
+
+### 场景三：Teacher Prompt 变长后要不要重新采样 Student？
+假设因为换了更详细的参考解，Teacher prompt 从 **30** Token 增长到 **35** Token，而 Student 已经生成了那 4 个 Token：
+* **是否需要重采 Student 回答？** —— **绝对不需要！**
+* 只需保留原有的 4 个 Student completion Token IDs，在新的 35-Token Teacher 前缀下重新复评，并把切片 `lp[0, 34:38]` 对齐回 Student 的 `aligned[9:13]`。一旦重采，你就换掉了被评价的样本，破坏了控制变量比较。
+
+---
+
+## 5. 顺着真实代码读一遍（step-0 复用 + 特权前缀对齐）
+
+本仓库在 `verl` 与 `native` 两条路径中，都严格守住了“step-0 冻结复用”与“特权前缀隔离”两条红线：
+
+| 文件位置 | 核心函数 / 逻辑 | 职责与工程亮点 |
+| :--- | :--- | :--- |
+| [verl_backend/worker.py](../src/agentic_rl/verl_backend/worker.py) · [gpu_worker.py](../src/agentic_rl/verl_backend/gpu_worker.py) | `self.models["teacher"] = self.models["reference"]` | **零额外显存设计**：OPSD 直接复用冻结的 step-0 `reference` 作为自教师，不重复加载第三份权重 |
+| [src/agentic_rl/trainers.py](../src/agentic_rl/trainers.py) | `teacher_logprobs(..., privileged="solution")` | 仅在 Teacher 系统提示中注入 `row["solution"]`，并在 `@torch.no_grad()` 下把评分搬回 Student 坐标系 |
+| [verl_backend/algorithms.py](../src/agentic_rl/verl_backend/algorithms.py) | `batch["advantages"] = (tlp - old).detach()` | 在 `build()` 中触发 `privileged="solution"`，并走 `lab_opd` 完成 Token 级反向 KL 更新 |
+
+### 核心代码片段 1：固定 step-0 自教师的创建与复用（[trainers.py](../src/agentic_rl/trainers.py) · [worker.py](../src/agentic_rl/verl_backend/worker.py)）
 ```python
+# Native 后端（trainers.py）：开训时复制一次权重并永久冻结
+if algo == "opsd":
+    teacher = policy.frozen_copy()  # Fixed step-0 parameters, privileged context only.
+
+# verl 后端（worker.py）：直接复用 step-0 冻结 reference 副本作为 teacher
+elif config["algorithm"] == "opsd":
+    self.models["teacher"] = self.models["reference"]
+```
+
+### 核心代码片段 2：特权 `solution` 注入与坐标系对齐（[trainers.py](../src/agentic_rl/trainers.py)）
+```python
+if privileged == "solution":
+    ids, _ = teacher.prompt(
+        row["prompt"],
+        MATH_SYSTEM + "\nReference solution (teacher only): " + row["solution"],
+    )
 suffix = s.tokens[s.prompt_length :]
 t = Sample(ids + suffix, [0.0] * len(ids) + s.mask[s.prompt_length :], len(ids))
 lp, _, _ = teacher.score([t])
+
+# 关键：将更长的 Teacher 输出切片精确搬回 Student 的 completion 位置
+aligned = torch.zeros(len(s.tokens) - 1, device=student.device)
 aligned[s.prompt_length - 1 :] = lp[0, len(ids) - 1 :].to(student.device)
 ```
 
-`ids` 是更长的 Teacher prompt；`suffix` 保留 Student 的 token IDs；新的 mask 排除 Teacher 多出来的上下文；最后一行把 completion 概率搬回 Student 坐标系。`privileged="solution"` 的分支负责把参考解仅放入 Teacher prompt。
+---
 
-这也是为什么不能偷偷截断 Teacher prompt 然后仍按旧下标对齐。上下文不够时需要明确筛选数据、调整预算或使用支持更长上下文的模型。
+## 6. 动手实验与控制变量校验命令
 
-## 冻结与更新分别在哪里
-
-位置对齐后，还要保证角色的时间边界：哪些参数开训后固定，哪些随每批变化。否则“固定教师带额外信息”会悄悄变成“不断变化的另一种自教师算法”。
-
-[worker.py](../src/agentic_rl/verl_backend/worker.py)负责角色模型，OPSD Teacher 固定为 step-0 副本；[algorithms.py](../src/agentic_rl/verl_backend/algorithms.py)在 build 中选择 solution 特权复评并构造 `teacher_log_probs - old`；[verl losses.py](../src/agentic_rl/verl_backend/losses.py)通过 `lab_opd` 更新 Student。
-
-与 AgentOPSD 区分：本章用固定 step-0 Teacher 并直接给逐 token 蒸馏信号；[AgentOPSD](../13-agentopsd/TUTORIAL.md)在每批使用当前策略的额外 Skill 视角来调整轮次信用，还保留终局 GRPO 优势的方向。两者不应只因为名字接近就写成同一算法。
-
-## 自己验证什么
-
-现在可以设计控制变量检查。保持学生 token 不变，只让教师是否看到 solution 发生变化，可以观察信息差是否真的进入反馈；这比比较两批不同回答的 loss 更容易解释。
+本章常规数据取自 [Openthoughts_math_30k_opsd](https://huggingface.co/datasets/siyanzhao/Openthoughts_math_30k_opsd)（详情见 [DATA.md](../docs/DATA.md)），评测时在不含任何参考解的独立数学题（如 AIME 2025 子集或 `eval.jsonl`）上自由生成判分：
 
 ```bash
+# 激活环境
+source .venv/bin/activate
+
+# 1. 默认教学入口：运行 OPSD 的 verl 路径（2 个 CPU worker）
 .venv/bin/arl train 12-opsd/verl.yaml --smoke --verl-workers 2
+
+# 2. 等价薄入口
+python 12-opsd/train.py --smoke
+
+# 3. 原生逐行对照路径（可在 trajectories.jsonl 核对 Student prompt 不含 solution）
+python 12-opsd/train.py --smoke --backend native
+
+# 4. 独立评测（把 RUN_NAME 替换为终端输出的实际目录名）
+RUN_DIR="runs/RUN_NAME"
+python 12-opsd/eval.py --checkpoint "$RUN_DIR/checkpoint-final" --limit 32
 ```
 
-建议做三个检查：开训前后 Teacher 权重摘要相同；Student 轨迹的 prompt 没有 solution；Teacher 与 Student 的 completion IDs 相同。再做一个消融：固定同一批 Student 轨迹，只改变 Teacher 是否看到 solution，观察 gap 如何变化。
+**推荐三项控制变量检查**（比盲目盯 Loss 更有价值）：
+1. 对比开训前与训练结束后的 Teacher 权重哈希摘要，确认 step-0 参数**全程纹丝未动**；
+2. 抽查 `trajectories.jsonl` 中 Student 的输入 Prompt，确认**绝无 `Reference solution` 字段泄漏**；
+3. 固定同一批 Student 轨迹，仅开关 `privileged="solution"` 观察 `distill/sampled_reverse_kl` 是否从 `0` 附近跃迁为显著非零反馈。
 
-练习：Teacher prompt 从 30 token 增长为 35，Student 已生成 4 个 token，需要重新生成 Student 回答吗？答案：不需要。应保留这 4 个 token，在新 Teacher 上下文复评并重新对齐。若重生成，就换了被评价对象。
+---
 
-教师多看一份参考解，能否据此更好地评价学生？参考解若有错、过长或被模型忽略，教师就可能给出误导信号。比较两种教师条件时，用同一组独立问题评估学生，并从学生输入中移除 solution。
+## 7. 实战四大陷阱
 
-参考解数据来自 [Openthoughts_math_30k_opsd 发布页](https://huggingface.co/datasets/siyanzhao/Openthoughts_math_30k_opsd)，取样与来源版本见 [DATA.md](../docs/DATA.md)。
+1. **陷阱一：评测 Student 时不小心带上了 `solution`**  
+   这是特权蒸馏里最致命的数据泄漏——评测分数会虚高到接近满分，但模型上线后一旦拿掉参考解立刻原形毕露。
+2. **陷阱二：Teacher Prompt 超长被悄悄截断，却仍按旧下标对齐**  
+   部分数学参考解长达上千 Token，一旦触发上下文截断，必须重新核对 `len(ids)` 与对齐切片，或预先过滤掉超出上下文窗口的长样本。
+3. **陷阱三：把参考解当成绝对完美的真理**  
+   如果数据集中参考解本身有错、步骤过于跳跃，或者学生写出了与参考解截然不同的等价解法却被教师低估，自教师仍可能给出带偏见的反馈，必须以独立测试集正确率为最终准绳。
+4. **陷阱四：把 OPSD 与下一章 AgentOPSD 混为一谈**  
+   OPSD 使用**固定 step-0 自教师**直接产生逐 Token 反向 KL 梯度；而 [13 AgentOPSD](../13-agentopsd/TUTORIAL.md) 使用**当前批更新前快照**读取 `Skill` 来计算轮次证据，并在保留终局 GRPO 优势方向的前提下重塑轮次信用。
 
-## 新手自测
+---
 
-练习：学生偶然写出另一种同样正确的解法，与 solution 用词不同，是否必须逐字改成 solution？不是，本章训练目标由教师在学生实际前缀下给的概率决定，不是直接对 solution 做逐字交叉熵。不过教师是否能认可等价解法需要评估，不能由这种设计自动保证。
+## 8. 复习精要速查卡（Cheat Sheet）
 
-阅读原论文时可以跟踪两份输入。本章固定训练开始时的教师，用额外的参考解复评学生实际采到的 token，再根据两份概率之差更新学生。[Self-Distilled Reasoner](https://arxiv.org/html/2601.18734v1)
+| 核心术语 / 机制 | 数学定义 / 工程约定 | 核心算法与工程意义 | 代码位置 |
+| :--- | :--- | :--- | :--- |
+| **特权信息差** | Student 看 $`x`$，Teacher 看 $`(x, z)`$ | 无需外部大模型，同权重靠上下文不对称产生新监督 | `trainers.py -> teacher_logprobs` |
+| **固定 step-0 自教师** | $`\theta_0`$ 全程冻结（verl 直接复用 `reference`） | 防止教师随训练漂移失稳，且不增加额外权重显存 | `worker.py` · `trainers.py` |
+| **不对称坐标对齐** | `aligned[prompt_len - 1:] = lp[0, len(ids) - 1:]` | 精确消除 Teacher 加入 `solution` 后的前缀平移错位 | `trainers.py -> teacher_logprobs` |
+| **无 `solution` 零对照** | 开训时去掉 $`z`$ 应满足 $`d_{i,t} \equiv 0`$ | 最便宜的对齐与信息差接入正确性检验 | `tests/test_mechanisms.py` |
+| **严格评测隔离** | 评测阶段 Student 严禁接触 `solution` | 保证评估的是独立推理能力而非抄答案能力 | `12-opsd/eval.py` |
+
+---
+
+## 9. 新手自测：你能讲清楚这些原理吗？
+
+在进入下一章（13 AgentOPSD：把自教师思想引入多轮环境与轮次信用分配）之前，先不看解析检验以下四个问题：
+
+1. **学生偶然写出了一种与参考解 `solution` 完全不同、但数学上同样正确的解法，OPSD 会强迫它逐字改写成 `solution` 吗？**  
+   *解析*：**不会直接强迫逐字改写**。OPSD 不是拿 `solution` 当 SFT 交叉熵标签，而是让看过 `solution` 的自教师在**学生自己的前缀**下给学生实际生成的 Token 打分。不过，教师在多大程度上能认可等价解法取决于模型自身能力，仍需通过独立评测验证。
+2. **为什么不能把同一个模型复制两份、给完全相同的题目（不加 `solution`）互相做 OPSD 自蒸馏？**  
+   *解析*：权重、输入上下文与评估模式完全一致时，两份条件分布完全相同，每个位置上的 $`\ell_{i,t}^{old} - \ell_{i,t}^T \equiv 0`$，梯度恒为零，无法产生任何有效学习信号。
+3. **假设 Student prompt 长 10、生成了 4 个 Token；Teacher 加上 `solution` 后 prompt 变成 35 Token。对齐时应把 Teacher 的哪段 `logp` 下标搬到 Student 的哪段下标？**  
+   *解析*：应保留原来的 4 个 Student completion Token IDs（不重采），将 Teacher 的预测对数概率切片 **`lp[0, 34:38]`**（0-based）精准搬回到 Student 坐标系的 **`aligned[9:13]`**。
+4. **在 `verl` 后端中，为什么 OPSD 不需要额外加载第三份模型权重来做自教师？**  
+   *解析*：因为 OPSD 的自教师固定为开训时的 step-0 权重副本 $`\theta_0`$，与冻结的 `reference` 模型完全相同；`worker.py` 与 `gpu_worker.py` 直接令 `teacher` 复用 `reference` 实例，既保证了参数全程冻结，又省下了整份模型显存。
+
+---
+
+**延伸资料：** 方法背景与实验分析见 [Self-Distilled Reasoner (arXiv:2601.18734)](https://arxiv.org/html/2601.18734v1)；本章固定 step-0 自教师与不对称前缀对齐实现以本仓库源码为准。
 
 <!-- NAV:BOTTOM:BEGIN -->
 [← 上一章：11 General OPD：学生采样与教师反馈](../11-general-opd/TUTORIAL.md) · [全书目录](../docs/CHAPTERS.md) · [本篇目录](../docs/families/03-distillation.md) · [下一章：13 AgentOPSD：自教师辅助的轮次信用 →](../13-agentopsd/TUTORIAL.md)
