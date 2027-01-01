@@ -37,7 +37,7 @@ python examples/math/loss_walkthrough.py
 
 算法教程配有手算例子、源码入口和运行命令。工具篇里，Search-R1 读取检索结果，ALFWorld 接收文字观察，Vision-GRPO 根据图像回答问题。连续控制篇使用低维状态和目标坐标驱动 FetchReach 机械臂。[路径与环境配置](docs/PORTABILITY.md)
 
-模型技术报告单独收在 [Basic LLM](Basic%20LLM/README.md)，可以对照算法章节阅读 DeepSeek 和 MiMo 的后训练方法。
+模型技术报告单独收在 [Basic LLM](Basic%20LLM/README.md)，可以对照算法章节阅读 DeepSeek 和 MiMo 的后训练方法。多智能体综述生成系统 **SEER** 脱敏代码收在 [examples/seer](examples/seer/README.md)。
 
 ## 三条阅读路线
 

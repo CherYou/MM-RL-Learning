@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "seer-agent"
+version = "0.1.0"
+description = "Evidence-grounded multi-agent scientific survey generation"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "matplotlib>=3.7",
+    "numpy>=1.24",
+    "openai>=1.0",
+    "python-dotenv>=1.0",
+    "requests>=2.31",
+]
+
+[project.optional-dependencies]
+# Hybrid Paper DB retrieval. Both are optional: without dashscope the retriever
+# silently falls back to sparse-only, and without rank_bm25 the sparse half
+# falls back to keyword-TF scoring. Install this extra for the full hybrid.
+retrieval = [
+    "dashscope>=1.24",
+    "rank_bm25>=0.2.2",
+]
+
+[project.scripts]
+seer = "seer.pipeline.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["seer*"]
+
+[tool.setuptools.package-data]
+seer = ["resources/latex/*"]

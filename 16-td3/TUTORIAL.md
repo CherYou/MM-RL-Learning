@@ -6,168 +6,220 @@
 
 [学习路线](../docs/LEARNING_PATH.md) · [FOUNDATIONS：MDP/Q/回放](../01-foundations/FOUNDATIONS.md#foundations-map) · [SAC（可对照）](../17-sac/TUTORIAL.md) · [运行说明](README.md)
 
-**本章默认教学入口：PyTorch embodied（FetchReach）。** 先看 DDPG 的确定性策略，再看 TD3 给它加了哪三项稳定机制。
+**本章默认教学入口：PyTorch embodied（真实 MuJoCo `FetchReach-v4` 机械臂）。** 建议先读 [FOUNDATIONS](../01-foundations/FOUNDATIONS.md) 复习 MDP、Q 函数与经验回放；先看 DDPG 的确定性策略思路，再看 TD3 给它加了哪三项稳定机制。
 
-**相对 SAC / 语言模型策略更新：**
+**本章学习任务：** 理解连续控制任务为什么无法像离散词表一样枚举动作概率；掌握 TD3（Twin Delayed Deep Deterministic Policy Gradient，[原论文](https://arxiv.org/abs/1802.09477) · [Spinning Up 指南](https://spinningup.openai.com/en/latest/algorithms/td3.html)）应对 Actor-Critic 价值高估与误差放大的三把钥匙——**目标动作平滑、双 Critic 取小、延迟 Actor 与目标网络软更新**；分清“探索噪声 vs 目标平滑噪声”以及“环境步数 vs Critic 更新次数”，并顺着 `embodied/agents.py` 走通完整 PyTorch 实现。
 
-| 组件 | SAC（软策略） | TD3（确定性策略） | LLM GRPO |
-| --- | --- | --- | --- |
-| Actor 输出 | 随机密度 + tanh | **确定性** `a=μ(s)` + 探索噪声 | token 分布 |
-| 熵目标 | 有（α 自动温度） | 无 | 通常无（或 KL ref） |
-| Critic | 双 Q 取小 | 双 Q 取小 + **目标动作平滑** | 组优势 / V |
-| Actor 节奏 | 通常每步 | **延迟**：每 K 次 critic 后更新 | 每次策略 step |
-| 可导性 | 重参数化采样 | **∂Q/∂a** 链式到 μ | 重新打分 logprob |
+---
 
-**延迟更新示意（参数变化表，构造例）：** 设 K=2，记录 `critic_step` 与 `actor_step`：
-
-| 循环步 | Critic 更新？ | Actor 更新？ | 目标网络 Soft-update？ |
-| ---: | --- | --- | --- |
-| 1 | 是 | 否 | 否 |
-| 2 | 是 | **是** | **是**（actor+critic 目标） |
-| 3 | 是 | 否 | 否 |
-| 4 | 是 | **是** | **是** |
-
-不要用 `.grad=0` 单独证明“没更新”；应比较更新前后参数差值。
-
-先读[前置知识](../01-foundations/FOUNDATIONS.md)。TD3（Twin Delayed Deep Deterministic Policy Gradient）解决连续动作 actor-critic 中价值高估与误差放大的问题，核心是双 critic、延迟策略更新、目标动作平滑。[原论文](https://arxiv.org/abs/1802.09477)是机制来源，本章用独立的机械臂例子解释对应代码。
+从本章起，我们进入「连续控制与离线强化学习」篇。与前面十几章在离散词表上输出 Token 不同，在 `FetchReach-v4` 机械臂控制中，策略输入是 10 维机械观察 + 3 维目标坐标（共 13 维），输出则是 **4 维连续归一化动作向量**（范围 `[-1, 1]`）。
 
 ![TD3 的双 critic、延迟更新和目标平滑](../docs/assets/algorithms/td3.png)
 
-在 FetchReach 中，机械臂需要把末端移动到指定坐标。双表盘表示两个价值估计，下面会看到它们怎样和延迟更新、目标动作扰动配合。
+图中的双表盘代表两个独立初始化的 Critic 价值网络，用来压制单一价值估计在连续动作空间里的偶然高估尖峰。
 
-## 0. 先理解 DDPG，才知道 TD3 改了什么
+---
 
-DDPG 是 **Deep Deterministic Policy Gradient，深度确定性策略梯度**。Deterministic 表示给定状态，actor 直接输出一个动作，而不是先给词表分配概率再采样；deep 表示用神经网络表示策略和价值；policy gradient 表示通过梯度更新策略。TD3 在这个连续控制思路上加入三个稳定措施。
+## 1. 架构对比：SAC vs TD3 vs LLM GRPO
 
-为什么不用枚举动作？机械臂动作是连续向量，候选无限多。Critic 用 $`Q(s,a)`$ 给任意输入动作估计长期回报，actor 用 $`a=\mu_\theta(s)`$ 直接提出候选，再沿 Q 对动作的梯度移动。链式法则把“动作怎样影响评分”接到“参数怎样影响动作”：
+先用一张总表把连续控制（TD3 / SAC）与前面刚学完的语言模型 RL（GRPO）拉通对比：
 
-```math
-\nabla_\theta Q(s,\mu_\theta(s))=
-\left.\nabla_a Q(s,a)\right|_{a=\mu_\theta(s)}\nabla_\theta\mu_\theta(s).
-```
+| 机制维度 | SAC（第 17 章，随机软策略） | TD3（本章，确定性策略） | LLM GRPO（第 03 章） |
+| :--- | :--- | :--- | :--- |
+| **Actor 输出** | 随机高斯密度 + `tanh` 压缩 | **确定性动作** $`a = \mu_\theta(s)`$ + 外部探索噪声 | 离散词表 Token 概率分布 |
+| **熵正则目标** | 有（自动温度 $`\alpha`$） | **无**（靠外部噪声探索与平滑稳态） | 通常无（或加参考 KL） |
+| **Critic 结构** | 双 Q 取小 | **双 Q 取小 + 目标动作平滑** | 无学习式 Critic（用组内优势） |
+| **Actor 更新节奏** | 通常每步更新 | **延迟更新**：每 $`K`$ 次 Critic 后更新一次 | 每次策略更新步 |
+| **梯度反传路径** | 重参数化采样 | **$`\partial Q / \partial a`$ 链式直连 $`\mu_\theta`$** | 重新打分 `logprob` 比率 |
 
-这解释了 TD3 actor 为什么没有 PPO 那种离散 token 的 logprob 比率。它依赖一个对动作可导的学得 Q，而不是对真实物理环境求导。Replay（经验回放）保存旧转移，off-policy（离策略）允许用这些过去采集的数据更新。
+---
 
-Critic 的标签来自 Bellman 分解：当前实际奖励加下一状态的估计价值。这种用估计补全未来的方法叫 bootstrap。如果估值有误，actor 又专门寻找高估位置，错误可能形成反馈。接下来先看这个失败模式，再解释三个改动各堵住哪一环。
+## 2. 从 DDPG 切入：一个高估尖峰怎样把策略带偏？
 
-## 1. 一个错误的高分怎样把策略带偏
-
-想象你要选末端向右移动多少。critic 在 0.42 附近因为样本少，错误地预测了一座“高分尖峰”。actor 的工作恰好是寻找让 critic 评分最高的动作，于是会积极钻进这个误差。下次 bootstrap 又使用这个高分，错误可能继续传播。
-
-TD3 不依赖熵项，而是从预测和更新节奏上减少这样的反馈。它是确定性策略：$`a=\mu_\theta(s)`$。训练采集数据时另外加探索噪声；评估时直接用 $`\mu_\theta(s)`$。
-
-## 2. 三个改动怎样写成公式
-
-第一项让下一步 target 不只依赖一个极窄的动作尖峰，第二项降低偶然高估进入 target 的机会，第三项减少 actor 追逐尚未稳定的 critic。目标网络是慢速跟随的参数副本，用于产生较平稳标签；并不是冻结至训练结束的 reference。[Spinning Up 的 TD3 教程](https://spinningup.openai.com/en/latest/algorithms/td3.html)也按这些角色解释机制。
-
-**目标动作平滑**先产生一个附近的动作：
+**DDPG（Deep Deterministic Policy Gradient）**直接用神经网络 $`a = \mu_\theta(s)`$ 吐出连续动作向量，同时训练一个对动作可导的评论家 $`Q_\phi(s, a)`$ 估计长期回报。Actor 的目标就是把动作往让 Critic 打分更高的方向推，借助链式法则直接反传梯度（无需对物理引擎求导，也不涉及离散 `logprob` 比率）：
 
 ```math
-\epsilon\sim\mathcal N(0,\sigma^2I),\quad
-\tilde a'=\mathrm{clip}\big(\mu_{\bar\theta}(s')+
-\mathrm{clip}(\epsilon,-c,c),-1,1\big).
+\nabla_\theta Q_\phi\bigl(s, \mu_\theta(s)\bigr)
+= \left.\nabla_a Q_\phi(s, a)\right|_{a = \mu_\theta(s)} \cdot \nabla_\theta \mu_\theta(s)
 ```
 
-这里是慢速目标 actor $`\bar\theta`$；$`\sigma`$ 控制扰动大小，$`c`$ 限制极端噪声。每次取一个随机扰动，通过重复抽样近似在邻域中平滑价值，不是一次前向遍历所有附近动作。
+但 DDPG 有一个极其危险的正反馈失稳回路：
+1. 假设 Critic 在动作 `a = 0.42` 附近因为采样稀疏，偶然拟合出了一座虚假的**高估尖峰**；
+2. Actor 的天职就是寻找让 $`Q`$ 最大的动作，于是会迅速钻进 `0.42` 这个误差尖峰；
+3. 下一次 Bellman Bootstrap 计算标签时又会引用这个虚高估值，导致误差滚雪球式放大、策略崩溃。
 
-**双 critic 取小**构造 bootstrap 标签：
+TD3 不靠增加熵项，而是从**标签构造**与**更新节奏**上精准堵住了这条正反馈链。
+
+---
+
+## 3. TD3 三大稳定积木与公式
+
+### 积木一：目标动作平滑（Target Policy Smoothing）
+在构造 Critic 目标标签时，给慢速目标 Actor $`\mu_{\bar\theta}(s')`$ 的输出叠加有界截断高斯噪声，避免标签过度依赖单一极窄尖峰：
 
 ```math
-y=r+\gamma(1-d)\min\{Q_{\bar\phi_1}(s',\tilde a'),Q_{\bar\phi_2}(s',\tilde a')\},
+\epsilon \sim \mathcal{N}(0, \sigma^2 I), \qquad
+\tilde a' = \mathrm{clip}\Bigl(\mu_{\bar\theta}(s') + \mathrm{clip}(\epsilon, -c, c),\; -1,\; 1\Bigr)
+```
+
+本地默认 `target_noise` $`\sigma = 0.2`$、`noise_clip` $`c = 0.5`$。每次更新只采一个扰动，靠多步随机抽样在动作邻域内平滑价值面。
+
+### 积木二：双 Critic 取小（Clipped Double Q-Learning）
+维护两套**结构相同、但初始化与权重完全独立**的 Critic 网络 $`Q_{\phi_1}, Q_{\phi_2}`$ 及其慢速目标副本 $`Q_{\bar\phi_1}, Q_{\bar\phi_2}`$，构造 Bellman 标签时取两者较小值：
+
+```math
+y = r + \gamma(1 - d)\min\Bigl(Q_{\bar\phi_1}(s', \tilde a'),\; Q_{\bar\phi_2}(s', \tilde a')\Bigr)
 ```
 
 ```math
-L_Q=\mathbb{E}[(Q_{\phi_1}(s,a)-y)^2+(Q_{\phi_2}(s,a)-y)^2].
+L_Q(\phi_1, \phi_2) = \mathbb{E}_{(s,a,r,s',d)\sim\mathcal{B}}\Bigl[\bigl(Q_{\phi_1}(s, a) - y\bigr)^2 + \bigl(Q_{\phi_2}(s, a) - y\bigr)^2\Bigr]
 ```
 
-这里 s、a、r、s' 分别是记录的当前状态、动作、即时奖励和下一状态；gamma 是未来回报的折扣，d=1 表示真正终止。$`\bar\phi`$ 是目标网络参数。两个 critic 的结构相同但初始化独立、权重独立；如果只是同一网络调用两次，就没有双估计的意义。
+其中 $`\gamma`$ 为折扣因子（[config.yaml](config.yaml) 默认 `0.98`），$`d \in \{0, 1\}`$ 仅在**真正终止（`terminated`）**时为 1，超时截断（`truncated`）不清零 bootstrap。
 
-**延迟 actor 更新**：每 $`K`$ 次 critic 更新后，最小化
+### 积木三：延迟 Actor 更新与 Polyak 软更新（Delayed Policy Updates）
+每执行 $`K`$（`policy_delay = 2`）次 Critic 更新，才更新一次 Actor（**仅最大化第一个 Critic $`Q_{\phi_1}`$**），并同步用 Polyak 软更新（`tau = 0.005`）把 Actor 与双 Critic 目标副本向当前权重缓慢挪动：
 
 ```math
-L_\pi=-\mathbb{E}_{s\sim\mathcal B}[Q_{\phi_1}(s,\mu_\theta(s))].
+L_\pi(\theta) = -\mathbb{E}_{s\sim\mathcal{B}}\Bigl[Q_{\phi_1}\bigl(s, \mu_\theta(s)\bigr)\Bigr], \qquad
+\bar\theta \leftarrow (1 - \tau)\bar\theta + \tau\theta, \quad
+\bar\phi_i \leftarrow (1 - \tau)\bar\phi_i + \tau\phi_i
 ```
 
-花体 B 表示 replay 抽到的一批记录状态。注意 actor 使用第一个 critic，target 使用两个 critic 的最小值。每次 actor 更新后，才将 actor 和双 critic 的慢速副本向当前参数移动：$`\bar\theta\leftarrow(1-\tau)\bar\theta+\tau\theta`$，critic 同理。Tau 是每次混入新参数的比例，较小的值使目标副本跟得更慢。
+延迟更新的节拍表（$`K = 2`$）：
 
-## 3. 手算：同一动作的两个分数
+| Critic 更新次数 `updates` | Critic 更新？ | Actor 更新？ | Actor + 双 Critic 目标网络软更新？ |
+| :---: | :---: | :---: | :---: |
+| `1` | 是 | 否 | 否 |
+| `2` | 是 | **是** | **是** |
+| `3` | 是 | 否 | 否 |
+| `4` | 是 | **是** | **是** |
 
-下面分别验证取小与两次裁剪，避免把“clip”都想成 PPO 的概率裁剪。这里裁剪的是动作或噪声，概率比并未出现。
+> [!TIP]
+> 验证第 1 步 Actor 确实没更新时，不要只检查 `.grad == 0`，应直接比较更新前后的**参数数值差**（参见 [test_embodied.py](../tests/test_embodied.py)）。
 
-令 $`r=-1,\gamma=0.9,d=0`$，平滑后的目标动作得到两项 Q：5 和 8。
+---
 
-```math
-y=-1+0.9\min(5,8)=3.5.
-```
+## 4. 全链路手算：三组核心场景追踪
 
-如果直接采用较高的 8，标签变成 6.2，误差已经多出 2.7。取小的目标也可能偏低，所以 TD3 不是消灭一切误差，而是控制 actor 最容易利用的高估方向。
+### 场景一：双 Q 取小如何拦截价值高估
+设即时奖励 $`r = -1`$、折扣 $`\gamma = 0.9`$、未终止 $`d = 0`$，平滑目标动作 $`\tilde a'`$ 经两个目标 Critic 打分得到 **`5.0`** 和 **`8.0`**：
+* **TD3 双 Q 取小**：$`y = -1 + 0.9 \times \min(5.0, 8.0) = -1 + 4.5 = \mathbf{3.5}`$；
+* **若误用较高的 `8.0`**：$`y_{over} = -1 + 0.9 \times 8.0 = \mathbf{6.2}`$——单步就凭空多出 **`+2.7`** 的高估误差！
 
-再看平滑：目标 actor 输出 0.9，采到噪声 0.4、$`c=0.2`$。先把噪声截成 0.2，再把动作 $`0.9+0.2`$ 截成 1。不要先截动作、后无界地加噪声。
+取小虽然可能引入轻微低估，但它精准压制了 Actor 最容易钻空子的**正向高估方向**。
 
-## 4. 两种噪声和两种时间轴
+### 场景二：目标动作平滑的“两次裁剪”顺序
+设目标 Actor 输出 $`\mu_{\bar\theta}(s') = 0.9`$，采到高斯噪声 $`\epsilon = +0.4`$，噪声截断界 $`c = 0.2`$：
+1. **先截断噪声**：$`\mathrm{clip}(0.4, -0.2, 0.2) = \mathbf{0.2}`$；
+2. **相加后再截断动作**：$`\mathrm{clip}(0.9 + 0.2, -1, 1) = \mathrm{clip}(1.1, -1, 1) = \mathbf{1.0}`$。
 
-手算中噪声只参与构造 critic 标签；真正让机械臂探索的噪声发生在另一条路径。因此现在必须区分数据采集和参数更新，否则容易把训练标签上的扰动直接送进评估动作。
+注意顺序绝对不能倒过来（如果先截动作再无界加噪声，会直接超出机械臂 `[-1, 1]` 合法动作范围）。
 
-环境探索噪声加在当前 actor 的动作上，用于收集新的状态分布。目标平滑噪声只在训练 critic 的 target 中出现，不会直接送进环境。代码分别用 `exploration_noise`、`target_noise` 和 `noise_clip` 配置。
+### 场景三：分清两种噪声与两种时间轴
+初学者调参最常混淆以下两组概念：
+* **两种噪声**：
+  * `exploration_noise = 0.1`：加在当前 Actor 输出上，**仅用于与 MuJoCo 环境交互采样**以探索新状态；
+  * `target_noise = 0.2` / `noise_clip = 0.5`：**仅用于训练期计算 Critic 目标标签**，绝不送进环境；
+  * **评测阶段**：两种噪声**全部关闭**，直接执行确定性动作 $`\mu_\theta(s)`$。
+* **两种时间轴**：
+  * `steps` 是环境交互步数（正式配置 `5000`，前 `warmup_steps = 1000` 步纯随机采集、不更新网络）；
+  * `Agent.updates` 是 Critic 更新次数，`policy_delay = 2` 按 `Agent.updates % 2 == 0` 触发，而不是无条件按环境步数取模。
 
-`steps` 是环境步数，`Agent.updates` 是 critic 更新次数。预热期间和 replay 不够大时，环境仍走、网络不更新。`policy_delay: 2` 是按更新次数取模，不是无条件每两个环境步就训练 actor。
+---
 
-## 5. 顺着代码找到每一个设计
+## 5. 顺着真实代码读一遍
 
-带着“三个机制、两种噪声、两种步数”读代码，就能逐一核对配置参数的作用。先读一条 update，再看外面的环境循环。
+| 文件位置 | 核心函数 / 类 | 职责与阅读重点 |
+| :--- | :--- | :--- |
+| [embodied/networks.py](../src/agentic_rl/embodied/networks.py) | `DeterministicPolicy` · `TwinQ` | MLP + `tanh` 输出归一化 4 维动作；两套独立 Q 网络及 `.minimum()` |
+| [embodied/agents.py](../src/agentic_rl/embodied/agents.py) | `bellman_target` · `Agent.update_online` · `polyak` | 目标动作平滑、双 Q 取小、冻结 Critic 权重反传 Actor、延迟软更新 |
+| [embodied/runner.py](../src/agentic_rl/embodied/runner.py) | `train` | 随机预热、带探索噪声采集、Replay 抽样、检查点重载一致性校验 |
+| [tests/test_embodied.py](../tests/test_embodied.py) | TD3 单元测试 | 断言第 1 步仅改 Critic、第 2 步才改 Actor 与目标副本 |
 
-| 代码 | 具体作用 |
-|---|---|
-| [networks.py](../src/agentic_rl/embodied/networks.py) 的 `DeterministicPolicy` | MLP 后接 tanh，输出归一化动作 |
-| [agents.py](../src/agentic_rl/embodied/agents.py) 的 `update_online` | 非 SAC 分支执行目标平滑、双 Q 与更新延迟 |
-| 同文件的 `polyak` | `lerp_` 混入比例为 tau 的当前参数 |
-| [runner.py](../src/agentic_rl/embodied/runner.py) 的 `train` | 随机预热、环境探索、replay 抽样 |
-| [test_embodied.py](../tests/test_embodied.py) | 检查第一步只改 critic，第二步才改 actor 和目标副本 |
-
-实际核心片段如下，周围的 target 构造在 `torch.no_grad()` 内：
-
+### 核心代码片段 1：目标动作平滑与双 Q 取小（[agents.py](../src/agentic_rl/embodied/agents.py)）
 ```python
-next_actions = (self.target_actor(following) + noise).clamp(-1, 1)
-values = self.target_critic.minimum(following, next_actions)
+with torch.no_grad():
+    noise = torch.randn_like(actions) * self.config.get("target_noise", 0.2)
+    noise = noise.clamp(-self.config.get("noise_clip", 0.5), self.config.get("noise_clip", 0.5))
+    next_actions = (self.target_actor(following) + noise).clamp(-1, 1)
+    values = self.target_critic.minimum(following, next_actions)
+    target = bellman_target(rewards, terminated, values, self.discount)
 ```
 
-actor 分支中的实际 loss 为：
-
+### 核心代码片段 2：延迟 Actor 更新与冻结 Critic 权重保 `dQ/da`（[agents.py](../src/agentic_rl/embodied/agents.py)）
 ```python
-actor_loss = -self.critic(states, self.actor(states))[0].mean()
+actor_due = stochastic or self.updates % self.config.get("policy_delay", 2) == 0
+if actor_due:
+    # 关键：冻结 Q 网络参数避免浪费梯度计算，同时保留 dQ/da 链式回传给 Actor！
+    self.critic.requires_grad_(False)
+    actor_loss = -self.critic(states, self.actor(states))[0].mean()  # 明确使用第一个 Q
+    metrics["loss/actor"] = self.optimize("actor", actor_loss)
+    self.critic.requires_grad_(True)
+    polyak(self.critic, self.target_critic, self.tau)
+    polyak(self.actor, self.target_actor, self.tau)
 ```
 
-`[0]` 明确选择第一个 Q。critic 权重暂时冻结，但前向仍保留动作的梯度路径。
+---
 
-## 6. 运行与检查
+## 6. 动手实验与校验命令
 
-运行前做一个可预测的检查：policy_delay=2 时，第一次 critic 更新不改 actor，第二次才改。若日志按多次更新平均，actor_updated 接近 0.5 才有意义，不能要求每一行都恰好为 0.5。
-
-具身依赖安装方法见 [README](README.md)。在仓库根目录：
+环境安装见 [16-td3/README.md](README.md) 与 [EMBODIED.md](../docs/EMBODIED.md)，在仓库根目录直接运行真实 `FetchReach-v4` 物理仿真（纯 CPU 即可，无需图形界面）：
 
 ```bash
+# 1. CPU 短实验（300 环境步，64 隐藏维，自动校验检查点重载一致性）
 .venv/bin/python 16-td3/train.py --smoke --output runs/my-td3-smoke
+
+# 2. 独立确定性评测（固定评估种子，无噪声）
 .venv/bin/python 16-td3/eval.py --checkpoint runs/my-td3-smoke/checkpoint-final --episodes 10 --seed 20000
+
+# 3. 正式默认配置（5000 环境步，含 1000 步随机预热，128 隐藏维）
+.venv/bin/python 16-td3/train.py --output runs/my-td3-full
 ```
 
-去掉 `--smoke` 使用 5000 环境步默认配置。训练采用真实 MuJoCo 物理状态，不需要图形界面。查看 `train/actor_updated` 的区间平均，预热后应在 0.5 左右；`loss/actor` 只对实际执行的 actor 更新取平均。`loss/critic` 小并不等价于机械臂已到达目标。
+看日志时重点核对：预热结束后 `train/actor_updated` 的区间均值应贴近 `0.5`；评测时注意区分“episode 内曾到达目标”与“最后一步仍在目标内”两项成功率，不要混为一谈。
 
-## 7. 与 SAC、HER 和 VLA 的关系
+---
 
-回到方法选择，TD3 的稳定机制与 SAC 的随机性目标解决的问题有重叠，但并不是只差一个超参数。下面按策略输出、目标项和数据修改来区分它们。
+## 7. 实战四大陷阱
 
-SAC 学随机策略并显式优化熵；TD3 学确定性策略，在交互时外加噪声。两者都复用旧数据、都有双 critic，但 actor loss 和 target 里的项不同。下一章介绍随机策略的 [SAC](../17-sac/TUTORIAL.md)。想看看如何保留 TD3 更新、只改变回放数据里的目标，可以接着读 [HER](../18-her/TUTORIAL.md)。
+1. **陷阱一：把回合超时（`truncated`）误当成真正终止（`terminated`）清零 bootstrap**  
+   FetchReach 达到最大步数超时只是环境时间界限，并非吸收态；按本仓库 `bellman_target` 约定，仅在 `terminated` 时清零未来价值。
+2. **陷阱二：把 `target_noise` 或 `exploration_noise` 带进评测阶段**  
+   目标平滑噪声只属于训练标签计算，探索噪声只属于交互采集；评测确定性策略时两者都必须关闭。
+3. **陷阱三：看到 `loss/critic` 非常小就以为机械臂已经学会了**  
+   在稀疏奖励（大多步都是 `-1`）下，Critic 很容易迅速拟合出一条平庸的常数负值曲线、`loss/critic` 极低，但策略根本没碰到过目标。务必以独立评测成功率为准。
+4. **陷阱四：把两个 Critic 误写成同一个网络调用两次**  
+   若不独立初始化两套参数，双 Q 取小将彻底退化回单 Q DDPG。
 
-检查 actor 开始偏爱的动作时，可以同时画出两个 critic 在附近的估值。若只在很窄的动作区间出现孤立高值，策略可能在利用估计误差。在数据稀疏的大动作空间中，这个检查尤其重要。
+---
 
-## 练习与答案
+## 8. 复习精要速查卡（Cheat Sheet）
 
-这些练习分别检查更新时机、评分来源、噪声归属与终止处理。若只能背出“三个技巧”却答不出它们，说明还没把机制接回一次实际更新。
+| 核心术语 / 机制 | 数学定义 / 默认配置 | 核心算法与工程意义 | 代码位置 |
+| :--- | :--- | :--- | :--- |
+| **确定性策略梯度** | $`\nabla_\theta Q(s, \mu_\theta(s)) = \nabla_a Q \cdot \nabla_\theta \mu_\theta`$ | 连续动作空间直接沿 $`\partial Q / \partial a`$ 移动，无需离散 `logprob` | `agents.py -> update_online` |
+| **目标动作平滑** | $`\tilde a' = \mathrm{clip}(\mu_{\bar\theta}(s') + \mathrm{clip}(\epsilon, -0.5, 0.5), -1, 1)`$ | 平滑动作邻域价值，防 Actor 钻进孤立误差尖峰 | `target_noise=0.2, noise_clip=0.5` |
+| **双 Q 取小** | $`y = r + \gamma(1-d)\min(Q_{\bar\phi_1}, Q_{\bar\phi_2})`$ | 压制正向高估误差在 Bellman bootstrap 中滚雪球 | `TwinQ.minimum()` |
+| **延迟更新 + Polyak** | 每 `policy_delay = 2` 步更新 Actor（用 $`Q_1`$）并软更新目标（`\tau = 0.005`） | 让 Critic 先收敛平稳，再移动策略与目标副本 | `agents.py -> polyak` |
+| **两类噪声隔离** | `exploration_noise=0.1`（交互）vs `target_noise=0.2`（标签） | 评测时两者皆关闭，互不混用 | `Agent.act` · `update_online` |
 
-1. $`K=2`$，第 5 次 critic 更新是否更新 actor？**不更新，第 6 次才更新。**
-2. actor loss 用双 Q 的平均值吗？**本实现用第一个 Q；不要从 target 的写法推断 actor 的写法。**
-3. 评估动作是否添加 target smoothing noise？**不添加，目标平滑属于训练标签计算。**
-4. 一个 episode 超时，是否要将该 transition 的 bootstrap 清零？**本 FetchReach 约定不清零，只在 terminated 时清零。**
+---
+
+## 9. 新手自测：你能讲清楚这些原理吗？
+
+在进入下一章（[17 SAC](../17-sac/TUTORIAL.md)：随机最大熵策略）或对比 [18 HER](../18-her/TUTORIAL.md)（保留 TD3 更新、只改回放目标）之前，先不看解析检验以下四个问题：
+
+1. **当 `policy_delay` $`K = 2`$ 时，第 5 次 Critic 更新会更新 Actor 吗？**  
+   *解析*：**不更新**。`5 % 2 != 0`，要等到第 6 次 Critic 更新时才更新 Actor 并同步软更新目标网络。
+2. **TD3 的 Actor Loss 是用两个 Critic 的平均值或最小值吗？**  
+   *解析*：**都不是，本实现明确使用第一个 Critic $`Q_{\phi_1}`$**（`self.critic(states, self.actor(states))[0]`）；不要从 Target 的 `min` 写法误推 Actor Loss 的写法。
+3. **在独立评测机械臂策略时，应该添加 `target_noise`（目标平滑噪声）吗？**  
+   *解析*：**不添加**。目标动作平滑仅用于训练期构造 Critic 的 Bellman 标签，评估时直接输出确定性动作 $`\mu_\theta(s)`$。
+4. **在 FetchReach 中，一个 Episode 因为步数超时（`truncated`）而结束，是否要把该步 transition 的 bootstrap 未来价值清零？**  
+   *解析*：**不清零**。超时只是人为的时间边界而非吸收态，本仓库 `bellman_target` 仅在真正终止（`terminated = 1`）时将未来价值清零。
+
+---
 
 <!-- NAV:BOTTOM:BEGIN -->
 [← 上一章：15 Harness-RL：调用记录与参数分区](../15-harness-rl/TUTORIAL.md) · [全书目录](../docs/CHAPTERS.md) · [本篇目录](../docs/families/05-control-offline.md) · [下一章：17 SAC：随机策略与最大熵目标 →](../17-sac/TUTORIAL.md)
